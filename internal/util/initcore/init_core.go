@@ -702,6 +702,18 @@ func externalVectorPartialNullAsRowNullEnabled() bool {
 
 var coreParamCallbackInitOnce sync.Once
 
+var knowhereFetchThreadPoolMu sync.Mutex
+
+func syncKnowhereFetchThreadPoolSize(ctx context.Context, params *paramtable.ComponentParam) {
+	// Read both settings under the resize lock so overlapping updates apply the latest values.
+	knowhereFetchThreadPoolMu.Lock()
+	defer knowhereFetchThreadPoolMu.Unlock()
+	// GetValue reruns the formatter against the current cap. It emits a decimal uint32.
+	size, _ := strconv.ParseUint(params.QueryNodeCfg.KnowhereFetchThreadPoolSize.GetValue(), 10, 32)
+	C.SegcoreSetKnowhereFetchThreadPoolNum(C.uint32_t(size))
+	mlog.Info(ctx, "Updated Knowhere fetch thread pool size", mlog.Uint64("knowhereFetchThreadPoolSize", size))
+}
+
 func SetupCoreConfigChangelCallback() {
 	coreParamCallbackInitOnce.Do(func() {
 		paramtable.Get().CommonCfg.IndexSliceSize.RegisterCallback(func(ctx context.Context, key, oldValue, newValue string) error {
@@ -734,21 +746,14 @@ func SetupCoreConfigChangelCallback() {
 			return nil
 		})
 
-		paramtable.Get().QueryNodeCfg.KnowhereFetchThreadPoolSize.RegisterCallback(func(ctx context.Context, key, oldValue, newValue string) error {
-			factor, err := strconv.ParseFloat(newValue, 64)
-			if err != nil {
-				return err
+		params := paramtable.Get()
+		fetchPoolHandler := config.NewHandler("querynode.knowhere.fetchpoolsize", func(event *config.Event) {
+			if event.HasUpdated {
+				syncKnowhereFetchThreadPoolSize(context.TODO(), params)
 			}
-			if factor <= 0 {
-				factor = 1
-			} else if factor > 32 {
-				factor = 32
-			}
-			knowhereFetchThreadPoolSize := uint32(float64(hardware.GetCPUNum()) * factor)
-			mlog.Info(context.TODO(), "UpdateKnowhereFetchThreadPoolSize", mlog.Uint32("knowhereFetchThreadPoolSize", knowhereFetchThreadPoolSize))
-			C.SegcoreSetKnowhereFetchThreadPoolNum(C.uint32_t(knowhereFetchThreadPoolSize))
-			return nil
 		})
+		params.Watch(params.QueryNodeCfg.KnowhereFetchThreadPoolSize.Key, fetchPoolHandler)
+		params.Watch(params.QueryNodeCfg.MaxKnowhereFetchThreadPoolSize.Key, fetchPoolHandler)
 
 		paramtable.Get().CommonCfg.HighPriorityThreadCoreCoefficient.RegisterCallback(func(ctx context.Context, key, oldValue, newValue string) error {
 			coefficient, err := strconv.ParseFloat(newValue, 64)
