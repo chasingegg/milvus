@@ -4412,6 +4412,7 @@ type queryNodeConfig struct {
 	StatsPublishInterval ParamItem `refreshable:"true"`
 
 	// segcore
+	MaxKnowhereFetchThreadPoolSize     ParamItem `refreshable:"true"`
 	KnowhereFetchThreadPoolSize        ParamItem `refreshable:"true"`
 	KnowhereThreadPoolSize             ParamItem `refreshable:"true"`
 	SearchFanoutPoolSizeRatio          ParamItem `refreshable:"true"`
@@ -5060,25 +5061,36 @@ If set to 0, time based eviction is disabled.`,
 	}
 	p.SearchFanoutPoolSizeRatio.Init(base.mgr)
 
+	p.MaxKnowhereFetchThreadPoolSize = ParamItem{
+		Key:          "queryNode.segcore.maxKnowhereFetchThreadPoolSize",
+		Version:      "3.0.0",
+		DefaultValue: "100",
+		Formatter: func(v string) string {
+			size, err := strconv.ParseUint(v, 10, 32)
+			if err != nil || size == 0 {
+				return p.MaxKnowhereFetchThreadPoolSize.DefaultValue
+			}
+			return v
+		},
+		Doc:    "Maximum number of threads in Knowhere's object-storage fetch pool. Caps the CPU-based size set by knowhereFetchThreadPoolNumRatio. Invalid values use the default of 100.",
+		Export: true,
+	}
+	p.MaxKnowhereFetchThreadPoolSize.Init(base.mgr)
+
 	p.KnowhereFetchThreadPoolSize = ParamItem{
 		Key:          "queryNode.segcore.knowhereFetchThreadPoolNumRatio",
 		Version:      "2.6.0",
-		DefaultValue: "16",
+		DefaultValue: "100",
 		Formatter: func(v string) string {
-			factor := getAsFloat(v)
-			if factor <= 0 {
-				factor = 1
-			} else if factor > 32 {
-				factor = 32
+			ratio := getAsFloat(v)
+			if ratio <= 0 || math.IsNaN(ratio) {
+				ratio = 1
 			}
-			knowhereFetchThreadPoolSize := uint32(float64(hardware.GetCPUNum()) * factor)
-			// avoid too many threads
-			if knowhereFetchThreadPoolSize > 100 {
-				knowhereFetchThreadPoolSize = 100
-			}
-			return strconv.FormatUint(uint64(knowhereFetchThreadPoolSize), 10)
+			threads := max(1, float64(hardware.GetCPUNum())*ratio)
+			limit := getAsUint64(p.MaxKnowhereFetchThreadPoolSize.GetValue())
+			return strconv.FormatUint(uint64(min(threads, float64(limit))), 10)
 		},
-		Doc:    "The number of threads in knowhere's fetch thread pool for object storage. The pool size will multiply with knowhereThreadPoolNumRatio([1, 32])",
+		Doc:    "Number of Knowhere object-storage fetch threads per CPU core.",
 		Export: false,
 	}
 	p.KnowhereFetchThreadPoolSize.Init(base.mgr)
