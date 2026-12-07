@@ -36,6 +36,31 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
 )
 
+func TestKnowhereFetchThreadPoolSize(t *testing.T) {
+	patch := mockey.Mock(hardware.GetCPUNum).Return(8).Build()
+	defer patch.UnPatch()
+	base := NewBaseTable(SkipRemote(true))
+	t.Cleanup(base.mgr.Close)
+	params := &ComponentParam{}
+	params.Init(base)
+	item := &params.QueryNodeCfg.KnowhereFetchThreadPoolSize
+	assert.EqualValues(t, 128, item.GetAsUint32())
+	for _, tc := range []struct {
+		ratio string
+		want  uint32
+	}{
+		{"40.5", 324},
+		{"1.25", 10},
+		{"0", 8},
+		{"536870912", 8}, // 8 * ratio does not fit in the native uint32 thread count.
+	} {
+		t.Run(tc.ratio, func(t *testing.T) {
+			require.NoError(t, params.Save(item.Key, tc.ratio))
+			assert.Equal(t, tc.want, item.GetAsUint32())
+		})
+	}
+}
+
 func TestSearchFanoutPoolSizeRatio(t *testing.T) {
 	params := &ComponentParam{}
 	base := NewBaseTable(SkipRemote(true))

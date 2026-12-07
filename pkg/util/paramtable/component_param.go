@@ -5034,6 +5034,17 @@ func formatDurationWithMillisecondFallback(v string) string {
 	return v
 }
 
+// KnowhereFetchThreadCount scales the CPU count by the configured fetch ratio.
+// A non-positive ratio or a count outside the native uint32 range uses one thread per CPU.
+func KnowhereFetchThreadCount(factor float64) uint32 {
+	cores := hardware.GetCPUNum()
+	threads := float64(cores) * factor
+	if factor <= 0 || math.IsNaN(threads) || threads >= math.MaxUint32+1 {
+		return uint32(cores)
+	}
+	return uint32(threads)
+}
+
 // ResolveLoadAdmissionLimits returns QueryNode's effective byte and slot limits.
 // The declared defaults apply only to async loading. Use the lookup's missing
 // status, not its numeric value, so explicit values (including 0) always win.
@@ -5529,20 +5540,9 @@ If set to 0, time based eviction is disabled.`,
 		Version:      "2.6.0",
 		DefaultValue: "16",
 		Formatter: func(v string) string {
-			factor := getAsFloat(v)
-			if factor <= 0 {
-				factor = 1
-			} else if factor > 32 {
-				factor = 32
-			}
-			knowhereFetchThreadPoolSize := uint32(float64(hardware.GetCPUNum()) * factor)
-			// avoid too many threads
-			if knowhereFetchThreadPoolSize > 100 {
-				knowhereFetchThreadPoolSize = 100
-			}
-			return strconv.FormatUint(uint64(knowhereFetchThreadPoolSize), 10)
+			return strconv.FormatUint(uint64(KnowhereFetchThreadCount(getAsFloat(v))), 10)
 		},
-		Doc:    "The number of threads in knowhere's fetch thread pool for object storage. The pool size will multiply with knowhereThreadPoolNumRatio([1, 32])",
+		Doc:    "Number of Knowhere object-storage fetch threads per CPU core. The pool size is the CPU core count multiplied by this ratio, rounded down.",
 		Export: false,
 	}
 	p.KnowhereFetchThreadPoolSize.Init(base.mgr)

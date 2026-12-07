@@ -729,12 +729,7 @@ func SetupCoreConfigChangelCallback() {
 			if err != nil {
 				return err
 			}
-			if factor <= 0 {
-				factor = 1
-			} else if factor > 32 {
-				factor = 32
-			}
-			knowhereFetchThreadPoolSize := uint32(float64(hardware.GetCPUNum()) * factor)
+			knowhereFetchThreadPoolSize := paramtable.KnowhereFetchThreadCount(factor)
 			mlog.Info(context.TODO(), "UpdateKnowhereFetchThreadPoolSize", mlog.Uint32("knowhereFetchThreadPoolSize", knowhereFetchThreadPoolSize))
 			C.SegcoreSetKnowhereFetchThreadPoolNum(C.uint32_t(knowhereFetchThreadPoolSize))
 			return nil
