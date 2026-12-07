@@ -36,7 +36,7 @@
 #include "storage/AsyncLoadExecutor.h"
 #include "storage/LoadConfig.h"
 #include "storage/ThreadPools.h"
-#include "storage/LoadAdmissionController.h"
+#include "cachinglayer/LoadAdmissionController.h"
 
 namespace milvus::segcore::storagev2translator {
 namespace {
@@ -93,11 +93,11 @@ class WindowFailureState {
 };
 
 // Maps load priority to the load admission class.
-[[nodiscard]] constexpr storage::LoadAdmissionPriority
+[[nodiscard]] constexpr cachinglayer::LoadAdmissionPriority
 AdmissionPriority(const milvus::proto::common::LoadPriority priority) noexcept {
     return priority == milvus::proto::common::LoadPriority::LOW
-               ? storage::LoadAdmissionPriority::Low
-               : storage::LoadAdmissionPriority::High;
+               ? cachinglayer::LoadAdmissionPriority::Low
+               : cachinglayer::LoadAdmissionPriority::High;
 }
 
 // Throws FollyCancel when a pipeline phase observes cancellation.
@@ -149,7 +149,7 @@ folly::coro::Task<void>
 FinalizeWindowAsync(const int64_t segment_id,
                     AsyncReadWindow window,
                     std::shared_ptr<const CellReadCallback> consume_cell,
-                    storage::LoadAdmissionLease lease,
+                    cachinglayer::LoadAdmissionLease lease,
                     RecordBatches batches,
                     std::shared_ptr<WindowFailureState> failure_state) {
     try {
@@ -176,7 +176,7 @@ LoadWindowAsync(const int64_t segment_id,
                 std::shared_ptr<milvus_storage::api::ChunkReader> chunk_reader,
                 AsyncReadWindow window,
                 std::shared_ptr<const CellReadCallback> consume_cell,
-                storage::LoadAdmissionLease lease,
+                cachinglayer::LoadAdmissionLease lease,
                 std::function<folly::Executor::KeepAlive<>()>
                     finalization_executor_provider,
                 const milvus::proto::common::LoadPriority load_priority,
@@ -243,7 +243,7 @@ ReadCellsAsyncImpl(
     std::function<folly::Executor::KeepAlive<>()>
         finalization_executor_provider,
     const milvus::proto::common::LoadPriority load_priority,
-    const storage::LoadAdmissionPriority admission_priority,
+    const cachinglayer::LoadAdmissionPriority admission_priority,
     folly::CancellationToken context_cancellation_token) {
     const auto caller_cancellation_token =
         co_await folly::coro::co_current_cancellation_token;
@@ -272,10 +272,10 @@ ReadCellsAsyncImpl(
         read_window_bytes.value_or(static_cast<size_t>(
             milvus::storage::LoadFieldDataReadWindowSizeBytes()));
     auto windows = BuildAsyncReadWindows(cells, effective_read_window_bytes);
-    auto& admission = storage::LoadAdmissionController::GetInstance();
+    auto& admission = cachinglayer::LoadAdmissionController::GetInstance();
     const auto* const priority_name =
-        admission_priority == storage::LoadAdmissionPriority::High ? "high"
-                                                                   : "low";
+        admission_priority == cachinglayer::LoadAdmissionPriority::High ? "high"
+                                                                        : "low";
     LOG_INFO(
         "[StorageV3] async load pipeline: segment {} loads {} cells in {} "
         "windows (read_window={}MB, budget_capacity={}MB, slot_capacity={}, "

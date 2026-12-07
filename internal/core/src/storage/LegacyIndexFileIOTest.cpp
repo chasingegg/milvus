@@ -33,6 +33,10 @@
 #include <optional>
 
 namespace milvus::storage {
+using cachinglayer::LoadAdmissionController;
+using cachinglayer::LoadAdmissionLease;
+using cachinglayer::LoadAdmissionPriority;
+
 namespace {
 constexpr auto kPriority = proto::common::LoadPriority::HIGH;
 

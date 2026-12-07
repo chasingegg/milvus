@@ -14,7 +14,7 @@
 #include "folly/coro/BlockingWait.h"
 #include "folly/coro/WithCancellation.h"
 #include "storage/AsyncLoadExecutor.h"
-#include "storage/LoadAdmissionController.h"
+#include "cachinglayer/LoadAdmissionController.h"
 #include "segcore/storagev2translator/AsyncLoadPipeline.h"
 #include "storage/LoadConfig.h"
 #include "common/FastMem.h"
@@ -4562,7 +4562,7 @@ SegmentGrowingImpl::LoadColumnGroup(
             {.read_window_bytes = window_bytes});
     } else {
         auto& pool = ThreadPools::GetExecutor(milvus::ThreadPoolPriority::HIGH);
-        auto& admission = storage::LoadAdmissionController::GetInstance();
+        auto& admission = cachinglayer::LoadAdmissionController::GetInstance();
         auto read_batches = PlanCellLoadBatches(std::move(cells), window_bytes);
         std::vector<folly::SemiFuture<folly::Unit>> futures;
         futures.reserve(read_batches.size());
@@ -4572,7 +4572,7 @@ SegmentGrowingImpl::LoadColumnGroup(
         for (size_t i = 0; i < read_batches.size(); ++i) {
             auto lease = folly::coro::blockingWait(admission.AcquireAsync(
                 {read_batches[i].batch_loading_overhead_bytes, 1},
-                storage::LoadAdmissionPriority::High));
+                cachinglayer::LoadAdmissionPriority::High));
             futures.emplace_back(
                 folly::via(&pool, [&, i, lease = std::move(lease)]() mutable {
                     // Release at task completion, even if its future stays alive.

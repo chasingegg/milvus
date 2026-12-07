@@ -46,7 +46,7 @@
 #include "storage/KeyRetriever.h"
 #include "storage/StatusToErrorCode.h"
 #include "storage/ThreadPools.h"
-#include "storage/LoadAdmissionController.h"
+#include "cachinglayer/LoadAdmissionController.h"
 #include "storage/Util.h"
 
 namespace milvus::segcore {
@@ -75,7 +75,8 @@ int64_t
 FieldDataLoadBatchSplitTargetBytes() {
     auto target = FieldDataLoadBatchTargetBytes();
     auto budget_capacity =
-        milvus::storage::LoadAdmissionController::GetInstance().CapacityBytes();
+        milvus::cachinglayer::LoadAdmissionController::GetInstance()
+            .CapacityBytes();
     if (budget_capacity == 0) {
         return target;
     }
@@ -475,7 +476,8 @@ LoadCellBatchesAsync(OpContext* op_ctx,
         cell_count,
         batches.size(),
         memory_limit >> 20,
-        storage::LoadAdmissionController::GetInstance().CapacityBytes() >> 20,
+        cachinglayer::LoadAdmissionController::GetInstance().CapacityBytes() >>
+            20,
         FieldDataReadWindowBytes() >> 20);
 
     AssertInfo(static_cast<bool>(finalize_cell),
@@ -487,9 +489,9 @@ LoadCellBatchesAsync(OpContext* op_ctx,
         caller_token);
     const auto pool_priority = milvus::PriorityForLoad(priority);
     auto& pool = ThreadPools::GetExecutor(pool_priority);
-    auto& budget = storage::LoadAdmissionController::GetInstance();
+    auto& budget = cachinglayer::LoadAdmissionController::GetInstance();
     const auto budget_priority =
-        storage::LoadAdmissionPriorityForThreadPool(pool_priority);
+        LoadAdmissionPriorityForThreadPool(pool_priority);
     std::vector<folly::SemiFuture<LoadedCellBatch>> futures;
     std::vector<LoadedCellBatch> results;
     futures.reserve(batches.size());

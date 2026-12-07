@@ -30,6 +30,7 @@
 #include <folly/executors/CPUThreadPoolExecutor.h>
 #include <folly/executors/FunctionScheduler.h>
 
+#include "cachinglayer/LoadAdmissionController.h"
 #include "common/Common.h"
 #include "common/OpContext.h"
 namespace milvus {
@@ -87,6 +88,12 @@ enum ThreadPoolPriority {
     MIDDLE = 1,
     LOW = 2,
 };
+
+[[nodiscard]] constexpr cachinglayer::LoadAdmissionPriority
+LoadAdmissionPriorityForThreadPool(ThreadPoolPriority priority) noexcept {
+    return priority == LOW ? cachinglayer::LoadAdmissionPriority::Low
+                           : cachinglayer::LoadAdmissionPriority::High;
+}
 
 inline ThreadPoolPriority
 PriorityForLoad(milvus::proto::common::LoadPriority priority) {

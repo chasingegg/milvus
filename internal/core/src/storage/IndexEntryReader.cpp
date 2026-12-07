@@ -14,6 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "storage/ThreadPools.h"
 #include "storage/IndexEntryReader.h"
 
 #include <fcntl.h>
@@ -42,7 +43,7 @@
 #include "storage/EntryStreamUtils.h"
 #include "storage/Crc32cUtil.h"
 #include "storage/PluginLoader.h"
-#include "storage/LoadAdmissionController.h"
+#include "cachinglayer/LoadAdmissionController.h"
 
 namespace milvus::storage {
 namespace {
@@ -55,18 +56,18 @@ struct ActiveSliceTask {
     std::shared_ptr<StreamSliceResult> result;
     folly::SemiFuture<folly::Unit> future =
         folly::SemiFuture<folly::Unit>::makeEmpty();
-    LoadAdmissionLease lease;
+    cachinglayer::LoadAdmissionLease lease;
     bool manual_release = false;
 };
 
 // Translate admission cancellation without masking read/validation failures.
-folly::coro::Task<LoadAdmissionLease>
+folly::coro::Task<cachinglayer::LoadAdmissionLease>
 AcquireEntrySlice(size_t bytes,
-                  LoadAdmissionPriority priority,
+                  cachinglayer::LoadAdmissionPriority priority,
                   const folly::CancellationToken& token) {
     try {
-        co_return co_await LoadAdmissionController::GetInstance().AcquireAsync(
-            {bytes, 1}, priority, token);
+        co_return co_await cachinglayer::LoadAdmissionController::GetInstance()
+            .AcquireAsync({bytes, 1}, priority, token);
     } catch (const folly::OperationCancelled&) {
         ThrowInfo(ErrorCode::FollyCancel, "Index entry admission cancelled");
     }
@@ -160,7 +161,7 @@ ReadOrderedEntryStream(
     }
 
     auto& pool = ThreadPools::GetExecutor(priority);
-    auto& budget = LoadAdmissionController::GetInstance();
+    auto& budget = cachinglayer::LoadAdmissionController::GetInstance();
     const auto budget_priority = LoadAdmissionPriorityForThreadPool(priority);
     const size_t max_active_tasks =
         std::min(num_slices, std::max<size_t>(1, pool.numThreads()));
@@ -200,7 +201,7 @@ ReadOrderedEntryStream(
             co_return false;
         }
 
-        LoadAdmissionLease admission;
+        cachinglayer::LoadAdmissionLease admission;
         if (block_for_budget) {
             try {
                 auto lease =

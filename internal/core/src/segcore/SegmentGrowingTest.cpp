@@ -70,7 +70,7 @@
 #include "segcore/SegmentGrowingImpl.h"
 #include "segcore/Utils.h"
 #include "storage/LoadConfig.h"
-#include "storage/LoadAdmissionController.h"
+#include "cachinglayer/LoadAdmissionController.h"
 #include "folly/coro/BlockingWait.h"
 #include "storage/Util.h"
 #include "test_utils/DataGen.h"
@@ -288,7 +288,7 @@ class GrowingManifestLoadTest : public ::testing::TestWithParam<bool> {
     void
     SetUp() override {
         async_enabled_ = storage::LoadAsyncReadEnabled();
-        auto& admission = storage::LoadAdmissionController::GetInstance();
+        auto& admission = cachinglayer::LoadAdmissionController::GetInstance();
         bytes_ = admission.CapacityBytes();
         slots_ = admission.CapacitySlots();
         storage::SetLoadAsyncReadEnabled(GetParam());
@@ -299,7 +299,7 @@ class GrowingManifestLoadTest : public ::testing::TestWithParam<bool> {
     void
     TearDown() override {
         storage::SetLoadAsyncReadEnabled(async_enabled_);
-        auto& admission = storage::LoadAdmissionController::GetInstance();
+        auto& admission = cachinglayer::LoadAdmissionController::GetInstance();
         admission.SetCapacityBytes(bytes_);
         admission.SetCapacitySlots(slots_);
     }
@@ -380,10 +380,10 @@ TEST_P(GrowingManifestLoadTest, LoadStorageV3ManifestCapsRowsAtCheckpoint) {
     const auto low_tasks =
         milvus::monitor::internal_storage_pool_task_submitted_total_low.Value();
     if (GetParam()) {
-        auto& admission = storage::LoadAdmissionController::GetInstance();
+        auto& admission = cachinglayer::LoadAdmissionController::GetInstance();
         admission.SetCapacitySlots(1);
         auto lease = folly::coro::blockingWait(admission.AcquireAsync(
-            {0, 1}, storage::LoadAdmissionPriority::High));
+            {0, 1}, cachinglayer::LoadAdmissionPriority::High));
         auto load = std::async(std::launch::async,
                                [&] { segment->Load(trace_ctx, nullptr); });
         EXPECT_EQ(load.wait_for(std::chrono::milliseconds(100)),

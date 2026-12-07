@@ -56,13 +56,14 @@
 #include "storage/ThreadPools.h"
 
 using namespace milvus::storage;
+namespace cachinglayer = milvus::cachinglayer;
 
 namespace {
 
 class IndexEntryStreamConfigGuard {
  public:
     IndexEntryStreamConfigGuard()
-        : budget_(LoadAdmissionController::GetInstance()),
+        : budget_(cachinglayer::LoadAdmissionController::GetInstance()),
           capacity_bytes_(budget_.CapacityBytes()),
           capacity_slots_(budget_.CapacitySlots()) {
     }
@@ -73,7 +74,7 @@ class IndexEntryStreamConfigGuard {
     }
 
  private:
-    LoadAdmissionController& budget_;
+    cachinglayer::LoadAdmissionController& budget_;
     size_t capacity_bytes_;
     size_t capacity_slots_;
 };
@@ -1534,7 +1535,7 @@ TEST_F(IndexEntryWriterV3Test, ReadEntryStreamRejectsInvalidSliceSize) {
 TEST_F(IndexEntryWriterV3Test, ReadEntryStreamUsesDefaultSliceSize) {
     IndexEntryStreamConfigGuard guard;
     const size_t slice_size = DEFAULT_INDEX_FILE_SLICE_SIZE;
-    auto& budget = LoadAdmissionController::GetInstance();
+    auto& budget = cachinglayer::LoadAdmissionController::GetInstance();
     const auto max_task_transient_bytes =
         EntryStreamTransientBytes(MaxEntryStreamTaskBytes(), false);
     const auto unbounded_total = std::numeric_limits<size_t>::max();
@@ -1882,10 +1883,10 @@ TEST_F(IndexEntryWriterV3Test,
         writer.Finish();
     }
 
-    auto& budget = LoadAdmissionController::GetInstance();
+    auto& budget = cachinglayer::LoadAdmissionController::GetInstance();
     auto old_capacity = budget.CapacityBytes();
     budget.SetCapacityBytes(2 * entry_size);
-    budget.Acquire({entry_size, 1}, LoadAdmissionPriority::High);
+    budget.Acquire({entry_size, 1}, cachinglayer::LoadAdmissionPriority::High);
     bool budget_held = true;
     auto budget_cleanup = folly::makeGuard([&]() {
         if (budget_held) {
@@ -1974,7 +1975,7 @@ class IndexEntryStreamAdmissionTest
             }
             writer.Finish();
         }
-        auto& admission = LoadAdmissionController::GetInstance();
+        auto& admission = cachinglayer::LoadAdmissionController::GetInstance();
         // Either dimension alone must allow completed slices to release their
         // reservations while the caller is still submitting the remaining work.
         admission.SetCapacityBytes(limit_slots ? 0 : 1);
@@ -1994,9 +1995,9 @@ class IndexEntryStreamAdmissionTest
 
     void
     ExpectReservationReleased() {
-        auto& admission = LoadAdmissionController::GetInstance();
-        const bool acquired =
-            admission.TryAcquire({1, 1}, LoadAdmissionPriority::High);
+        auto& admission = cachinglayer::LoadAdmissionController::GetInstance();
+        const bool acquired = admission.TryAcquire(
+            {1, 1}, cachinglayer::LoadAdmissionPriority::High);
         EXPECT_TRUE(acquired);
         if (acquired) {
             admission.Release({1, 1});
@@ -2111,7 +2112,7 @@ INSTANTIATE_TEST_SUITE_P(
     });
 
 TEST_F(IndexEntryWriterV3Test, ReadEntryStreamConsumerExceptionDoesNotLeak) {
-    auto& admission = LoadAdmissionController::GetInstance();
+    auto& admission = cachinglayer::LoadAdmissionController::GetInstance();
     const auto old_slots = admission.CapacitySlots();
     admission.SetCapacitySlots(1);
     auto admission_cleanup =
@@ -2154,7 +2155,7 @@ TEST_F(IndexEntryWriterV3Test, ReadEntryStreamConsumerExceptionDoesNotLeak) {
 }
 
 TEST_F(IndexEntryWriterV3Test, ReadEntryStreamDrainsActiveTasksAfterError) {
-    auto& admission = LoadAdmissionController::GetInstance();
+    auto& admission = cachinglayer::LoadAdmissionController::GetInstance();
     const auto old_slots = admission.CapacitySlots();
     admission.SetCapacitySlots(2);
     auto admission_cleanup =
@@ -2214,12 +2215,12 @@ TEST_F(IndexEntryWriterV3Test, ReadEntryStreamCancellationWhileWaitingBudget) {
         writer.Finish();
     }
 
-    auto& budget = LoadAdmissionController::GetInstance();
+    auto& budget = cachinglayer::LoadAdmissionController::GetInstance();
     auto old_capacity = budget.CapacityBytes();
     const auto old_slots = budget.CapacitySlots();
     budget.SetCapacityBytes(0);
     budget.SetCapacitySlots(1);
-    budget.Acquire({slice_size, 1}, LoadAdmissionPriority::High);
+    budget.Acquire({slice_size, 1}, cachinglayer::LoadAdmissionPriority::High);
     auto cleanup =
         folly::makeGuard([&budget, old_capacity, old_slots, slice_size]() {
             budget.Release({slice_size, 1});
@@ -2286,7 +2287,7 @@ TEST_F(IndexEntryEncryptedV3Test, PositionedConsumerReleasesBeforeFutureGet) {
     auto restore_mode =
         folly::makeGuard([&] { FileWriter::SetMode(previous_mode); });
     FileWriter::SetMode(FileWriter::WriteMode::DIRECT);
-    auto& budget = LoadAdmissionController::GetInstance();
+    auto& budget = cachinglayer::LoadAdmissionController::GetInstance();
     const auto previous = budget.CapacityBytes();
     auto restore = folly::makeGuard([&] { budget.SetCapacityBytes(previous); });
     for (bool encrypted : {false, true}) {
@@ -2521,7 +2522,7 @@ TEST_F(IndexEntryWriterV3Test, PositionedFileRejectsCorruptPayloadAndCleansUp) {
 // One oversized slice owns admission exclusively, making failure-to-submitter
 // propagation deterministic: no later payload read may begin after it fails.
 TEST_F(IndexEntryEncryptedV3Test, PositionedFailureStopsFurtherReads) {
-    auto& budget = LoadAdmissionController::GetInstance();
+    auto& budget = cachinglayer::LoadAdmissionController::GetInstance();
     const auto previous = budget.CapacityBytes();
     auto restore = folly::makeGuard([&] { budget.SetCapacityBytes(previous); });
     for (bool encrypted : {false, true}) {
@@ -2605,7 +2606,7 @@ TEST_F(IndexEntryWriterV3Test, AsyncStreamAdmissionLeavesCallerResponsive) {
     }
     auto reader =
         IndexEntryReader::Open(CreateInputStream(path), GetFileSize(path));
-    auto& budget = LoadAdmissionController::GetInstance();
+    auto& budget = cachinglayer::LoadAdmissionController::GetInstance();
     budget.SetCapacityBytes(0);
     budget.SetCapacitySlots(1);
     const std::string entry_name = "data";
@@ -2613,7 +2614,7 @@ TEST_F(IndexEntryWriterV3Test, AsyncStreamAdmissionLeavesCallerResponsive) {
     for (bool positioned : {false, true}) {
         SCOPED_TRACE(positioned);
         folly::CancellationSource cancel;
-        budget.Acquire({0, 1}, LoadAdmissionPriority::High);
+        budget.Acquire({0, 1}, cachinglayer::LoadAdmissionPriority::High);
         bool held = true;
         std::atomic<size_t> callbacks{0};
         auto task =

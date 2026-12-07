@@ -473,6 +473,7 @@ OpenEngine(bool use_async,
         }
 
         auto config = params.knowhere_config;
+        config["enable_async_load"] = use_async;
         PrepareCommonLoadConfig(
             config, params, open_options, prefix, stream_backend, enable_mmap);
         if (plan.has_validity) {

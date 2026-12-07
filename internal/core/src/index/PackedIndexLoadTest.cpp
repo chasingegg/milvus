@@ -606,7 +606,7 @@ namespace {
 void
 CheckControlledPackedLoad(bool cancel_first) {
     milvus::test::ScopedLoadTransientBudget budget(0);
-    auto& admission = storage::LoadAdmissionController::GetInstance();
+    auto& admission = cachinglayer::LoadAdmissionController::GetInstance();
     const auto old_slots = admission.CapacitySlots();
     admission.SetCapacitySlots(8);
     auto restore =

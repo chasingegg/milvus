@@ -1982,7 +1982,7 @@ TEST_F(JsonKeyStatsUploadLoadTest,
     BuildAndUpload();
     const auto original_files = index_files_;
     const auto original_fs = fs_;
-    auto& admission = storage::LoadAdmissionController::GetInstance();
+    auto& admission = cachinglayer::LoadAdmissionController::GetInstance();
     const auto old_slots = admission.CapacitySlots();
     admission.SetCapacitySlots(1);
     auto restore =
@@ -2026,7 +2026,7 @@ TEST_F(JsonKeyStatsUploadLoadTest,
 }
 
 TEST_F(JsonKeyStatsUploadLoadTest, PreparationCancellationDrainsIssuedOpens) {
-    auto& admission = storage::LoadAdmissionController::GetInstance();
+    auto& admission = cachinglayer::LoadAdmissionController::GetInstance();
     const auto old_slots = admission.CapacitySlots();
     admission.SetCapacitySlots(1);
     auto restore =
@@ -2105,8 +2105,8 @@ TEST_F(JsonKeyStatsUploadLoadTest, PreparationCancellationDrainsIssuedOpens) {
         } else {
             ASSERT_TRUE(footer->WaitForSizeCall());
         }
-        const bool available =
-            admission.TryAcquire({0, 1}, storage::LoadAdmissionPriority::High);
+        const bool available = admission.TryAcquire(
+            {0, 1}, cachinglayer::LoadAdmissionPriority::High);
         EXPECT_FALSE(available);
         if (available)
             admission.Release({0, 1});

@@ -36,7 +36,6 @@
 #include "segcore/memory_planner.h"
 #include "storage/EntryStreamUtils.h"
 #include "storage/LocalFileIOPool.h"
-#include "storage/LoadOverheadController.h"
 #include "storage/ThreadPools.h"
 #include "storage/artifact/FileSource.h"
 #include "storage/artifact/LoadOptions.h"

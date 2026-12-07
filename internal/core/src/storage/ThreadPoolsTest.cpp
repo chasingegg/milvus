@@ -9,12 +9,13 @@
 // is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
 // or implied. See the License for the specific language governing permissions and limitations under the License
 
+#include "storage/LoadConfig.h"
 #include <chrono>
 #include <algorithm>
 #include <stdexcept>
 #include <system_error>
 #include "segcore/memory_planner.h"
-#include "storage/LoadAdmissionController.h"
+#include "cachinglayer/LoadAdmissionController.h"
 #include <vector>
 #include <atomic>
 #include <functional>
@@ -27,7 +28,7 @@
 #include <thread>
 
 #include "folly/ScopeGuard.h"
-#include "storage/LoadOverheadController.h"
+#include "cachinglayer/LoadOverheadController.h"
 #include "storage/ThreadPools.h"
 
 namespace milvus {
@@ -144,18 +145,22 @@ TEST(ThreadPool, LoadExecutorWorkerCountUsesCacheAfterInitialization) {
 }
 
 TEST(ThreadPool, InitializedOverheadGroupsDoNotAcquirePoolMapLock) {
-    milvus::storage::LoadMemoryOverheadController::GetInstance().GetOrCreate();
-    milvus::storage::LoadFileOverheadController::GetInstance().GetOrCreate();
+    milvus::cachinglayer::LoadMemoryOverheadController::GetInstance()
+        .GetOrCreate(milvus::storage::InitialLoadOverheadExecutorSlots());
+    milvus::cachinglayer::LoadFileOverheadController::GetInstance().GetOrCreate(
+        milvus::storage::InitialLoadOverheadExecutorSlots());
     auto pool_map_lock = milvus::ThreadPoolsTestAccess::LockPoolMap();
     std::promise<void> query_started;
     auto started = query_started.get_future();
     auto query = std::async(std::launch::async, [&query_started]() {
         query_started.set_value();
         return std::make_pair(
-            milvus::storage::LoadMemoryOverheadController::GetInstance()
-                .GetOrCreate(),
-            milvus::storage::LoadFileOverheadController::GetInstance()
-                .GetOrCreate());
+            milvus::cachinglayer::LoadMemoryOverheadController::GetInstance()
+                .GetOrCreate(
+                    milvus::storage::InitialLoadOverheadExecutorSlots()),
+            milvus::cachinglayer::LoadFileOverheadController::GetInstance()
+                .GetOrCreate(
+                    milvus::storage::InitialLoadOverheadExecutorSlots()));
     });
 
     const auto started_status = started.wait_for(std::chrono::seconds(1));
@@ -332,7 +337,7 @@ TEST(ThreadPool, RejectedBatchSubmissionReturnsAdmissionBytesAndSlots) {
         ThreadPoolsTestAccess::RestoreExecutor(ThreadPoolPriority::HIGH,
                                                std::move(original));
     });
-    auto& budget = storage::LoadAdmissionController::GetInstance();
+    auto& budget = cachinglayer::LoadAdmissionController::GetInstance();
     const auto previous_bytes = budget.CapacityBytes();
     const auto previous_slots = budget.CapacitySlots();
     budget.SetCapacityBytes(8);
@@ -343,16 +348,16 @@ TEST(ThreadPool, RejectedBatchSubmissionReturnsAdmissionBytesAndSlots) {
             // Reacquire each released dimension; a failed probe identifies the
             // original leaked reservation. Either way, remove exactly (8, 1).
             (void)budget.TryAcquire({8, 0},
-                                    storage::LoadAdmissionPriority::High);
+                                    cachinglayer::LoadAdmissionPriority::High);
             (void)budget.TryAcquire({0, 1},
-                                    storage::LoadAdmissionPriority::High);
+                                    cachinglayer::LoadAdmissionPriority::High);
             budget.Release({8, 1});
         }
         budget.SetCapacityBytes(previous_bytes);
         budget.SetCapacitySlots(previous_slots);
     });
     ASSERT_TRUE(
-        budget.TryAcquire({8, 1}, storage::LoadAdmissionPriority::High));
+        budget.TryAcquire({8, 1}, cachinglayer::LoadAdmissionPriority::High));
     budget.Release({8, 1});
     int reads = 0;
     int finalized = 0;
@@ -384,9 +389,9 @@ TEST(ThreadPool, RejectedBatchSubmissionReturnsAdmissionBytesAndSlots) {
     EXPECT_EQ(finalized, 0);
     // A ready future must not retain admission until its result is consumed.
     const bool bytes_returned =
-        budget.TryAcquire({8, 0}, storage::LoadAdmissionPriority::High);
+        budget.TryAcquire({8, 0}, cachinglayer::LoadAdmissionPriority::High);
     const bool slots_returned =
-        budget.TryAcquire({0, 1}, storage::LoadAdmissionPriority::High);
+        budget.TryAcquire({0, 1}, cachinglayer::LoadAdmissionPriority::High);
     EXPECT_TRUE(bytes_returned) << "submission failure leaked transient bytes";
     EXPECT_TRUE(slots_returned) << "submission failure leaked a load slot";
     if (bytes_returned) {
@@ -410,7 +415,7 @@ TEST(ThreadPool, RejectedBatchSubmissionReturnsAdmissionBytesAndSlots) {
     EXPECT_EQ(reads, 0);
     EXPECT_EQ(finalized, 0);
     const bool async_budget_returned =
-        budget.TryAcquire({8, 1}, storage::LoadAdmissionPriority::High);
+        budget.TryAcquire({8, 1}, cachinglayer::LoadAdmissionPriority::High);
     EXPECT_TRUE(async_budget_returned);
     if (async_budget_returned) {
         budget.Release({8, 1});

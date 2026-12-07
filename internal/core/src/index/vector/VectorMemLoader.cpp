@@ -282,6 +282,7 @@ PopulateState(bool use_async,
             ? proto::common::LoadPriority::LOW
             : proto::common::LoadPriority::HIGH;
     auto config = params.knowhere_config;
+    config["enable_async_load"] = use_async;
     config.erase(MMAP_FILE_PATH);
     config.erase(EMB_LIST_META_PATH);
     config.erase(EMB_LIST_RAW_INDEX_PATH);

@@ -54,7 +54,7 @@
 #include "storage/EntryStreamUtils.h"
 #include "storage/KeyRetriever.h"
 #include "storage/StatusToErrorCode.h"
-#include "storage/LoadOverheadController.h"
+#include "cachinglayer/LoadOverheadController.h"
 #include "storage/LoadConfig.h"
 #include "storage/Util.h"
 #include "storage/ThreadPools.h"
@@ -253,9 +253,11 @@ GroupChunkTranslator::GroupChunkTranslator(
             std::max(FieldDataLoadBatchTargetBytes(), max_overhead_size);
         auto max_file_runtime_unit =
             std::max(FieldDataLoadBatchTargetBytes(), max_cell_sz);
+        const auto executor_slots =
+            milvus::storage::InitialLoadOverheadExecutorSlots();
         auto memory_group =
-            milvus::storage::LoadMemoryOverheadController::GetInstance()
-                .GetOrCreate();
+            milvus::cachinglayer::LoadMemoryOverheadController::GetInstance()
+                .GetOrCreate(executor_slots);
         meta_.loading_overhead_config =
             milvus::cachinglayer::LoadingOverheadConfig{
                 milvus::cachinglayer::LoadingOverheadGroupBinding{
@@ -263,9 +265,9 @@ GroupChunkTranslator::GroupChunkTranslator(
                 use_mmap_
                     ? std::make_optional(
                           milvus::cachinglayer::LoadingOverheadGroupBinding{
-                              milvus::storage::LoadFileOverheadController::
+                              milvus::cachinglayer::LoadFileOverheadController::
                                   GetInstance()
-                                      .GetOrCreate(),
+                                      .GetOrCreate(executor_slots),
                               max_file_runtime_unit})
                     : std::nullopt};
     }

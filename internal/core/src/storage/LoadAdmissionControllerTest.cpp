@@ -14,7 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "storage/LoadAdmissionController.h"
+#include "cachinglayer/LoadAdmissionController.h"
 
 #include <algorithm>
 #include <barrier>
@@ -47,10 +47,16 @@
 #include "cachinglayer/lrucache/DList.h"
 #include "storage/LoadConfig.h"
 #include "storage/AsyncLoadExecutor.h"
-#include "storage/LoadOverheadController.h"
+#include "cachinglayer/LoadOverheadController.h"
 #include "storage/ThreadPools.h"
 
 namespace milvus::storage {
+using cachinglayer::LoadAdmissionController;
+using cachinglayer::LoadAdmissionLease;
+using cachinglayer::LoadAdmissionPriority;
+using cachinglayer::LoadFileOverheadController;
+using cachinglayer::LoadMemoryOverheadController;
+
 namespace {
 
 using AsyncAcquireReturn =
@@ -118,9 +124,10 @@ class LoadAdmissionControllerAsyncTest : public testing::Test {
 
 TEST_F(LoadAdmissionControllerAsyncTest, SharedOverheadFollowsAdmissionLimits) {
     using namespace cachinglayer;
-    const auto memory =
-        LoadMemoryOverheadController::GetInstance().GetOrCreate();
-    const auto file = LoadFileOverheadController::GetInstance().GetOrCreate();
+    const auto memory = LoadMemoryOverheadController::GetInstance().GetOrCreate(
+        milvus::storage::InitialLoadOverheadExecutorSlots());
+    const auto file = LoadFileOverheadController::GetInstance().GetOrCreate(
+        milvus::storage::InitialLoadOverheadExecutorSlots());
     const LoadingOverheadConfig config{LoadingOverheadGroupBinding{memory, 100},
                                        LoadingOverheadGroupBinding{file, 50}};
     // All operations on these singleton groups are sequential in this test.
@@ -138,9 +145,11 @@ TEST_F(LoadAdmissionControllerAsyncTest, SharedOverheadFollowsAdmissionLimits) {
         EXPECT_EQ(result.reserved, expected);
         EXPECT_EQ(list.ReleaseLoadingResource({{}, {}, overhead}, &config),
                   expected);
-        EXPECT_EQ(LoadMemoryOverheadController::GetInstance().GetOrCreate(),
+        EXPECT_EQ(LoadMemoryOverheadController::GetInstance().GetOrCreate(
+                      milvus::storage::InitialLoadOverheadExecutorSlots()),
                   memory);
-        EXPECT_EQ(LoadFileOverheadController::GetInstance().GetOrCreate(),
+        EXPECT_EQ(LoadFileOverheadController::GetInstance().GetOrCreate(
+                      milvus::storage::InitialLoadOverheadExecutorSlots()),
                   file);
     };
 
@@ -196,8 +205,14 @@ TEST_F(LoadAdmissionControllerAsyncTest, SharedOverheadFollowsActiveMode) {
     auto& memory = LoadMemoryOverheadController::GetInstance();
     auto& file = LoadFileOverheadController::GetInstance();
     const LoadingOverheadConfig sync{
-        LoadingOverheadGroupBinding{memory.GetOrCreate(), 100},
-        LoadingOverheadGroupBinding{file.GetOrCreate(), 50}};
+        LoadingOverheadGroupBinding{
+            memory.GetOrCreate(
+                milvus::storage::InitialLoadOverheadExecutorSlots()),
+            100},
+        LoadingOverheadGroupBinding{
+            file.GetOrCreate(
+                milvus::storage::InitialLoadOverheadExecutorSlots()),
+            50}};
     internal::DList list(false, {100000, 100000}, {}, {}, {});
     list.BindLoadingOverheadGroups(sync);
     auto unbind =
@@ -220,8 +235,12 @@ TEST_F(LoadAdmissionControllerAsyncTest, SharedOverheadFollowsActiveMode) {
     ThreadPools::ResizeThreadPool(HIGH, 3.0f / CPU_NUM);
     check(sync, {400, 200});
     milvus::storage::SetLoadAsyncReadEnabled(true);
-    EXPECT_EQ(memory.GetOrCreate(), sync.memory->group);
-    EXPECT_EQ(file.GetOrCreate(), sync.file->group);
+    EXPECT_EQ(
+        memory.GetOrCreate(milvus::storage::InitialLoadOverheadExecutorSlots()),
+        sync.memory->group);
+    EXPECT_EQ(
+        file.GetOrCreate(milvus::storage::InitialLoadOverheadExecutorSlots()),
+        sync.file->group);
     check(sync, {600, 400});
     ThreadPools::ResizeThreadPool(LOW, 2.0f / CPU_NUM);
     check(sync, {600, 400});  // Inactive workers do not overwrite admission.
@@ -242,7 +261,8 @@ TEST_F(LoadAdmissionControllerAsyncTest,
     using namespace cachinglayer;
     const LoadingOverheadConfig incomplete{
         LoadingOverheadGroupBinding{
-            LoadMemoryOverheadController::GetInstance().GetOrCreate(),
+            LoadMemoryOverheadController::GetInstance().GetOrCreate(
+                milvus::storage::InitialLoadOverheadExecutorSlots()),
             std::nullopt},
         std::nullopt};
     internal::DList list(false, {100000, 100000}, {}, {}, {});
@@ -274,10 +294,13 @@ TEST_F(LoadAdmissionControllerAsyncTest,
     using namespace cachinglayer;
     const LoadingOverheadConfig config{
         LoadingOverheadGroupBinding{
-            LoadMemoryOverheadController::GetInstance().GetOrCreate(),
+            LoadMemoryOverheadController::GetInstance().GetOrCreate(
+                milvus::storage::InitialLoadOverheadExecutorSlots()),
             std::nullopt},
         LoadingOverheadGroupBinding{
-            LoadFileOverheadController::GetInstance().GetOrCreate(), 1}};
+            LoadFileOverheadController::GetInstance().GetOrCreate(
+                milvus::storage::InitialLoadOverheadExecutorSlots()),
+            1}};
     internal::DList list(false, {1000000000, 1000000000}, {}, {}, {});
     list.BindLoadingOverheadGroups(config);
     auto unbind =
@@ -302,8 +325,10 @@ TEST_F(LoadAdmissionControllerAsyncTest,
 TEST_F(LoadAdmissionControllerAsyncTest,
        RejectedSlotShrinkRetriesAfterRelease) {
     using namespace cachinglayer;
-    auto memory = LoadMemoryOverheadController::GetInstance().GetOrCreate();
-    auto file = LoadFileOverheadController::GetInstance().GetOrCreate();
+    auto memory = LoadMemoryOverheadController::GetInstance().GetOrCreate(
+        milvus::storage::InitialLoadOverheadExecutorSlots());
+    auto file = LoadFileOverheadController::GetInstance().GetOrCreate(
+        milvus::storage::InitialLoadOverheadExecutorSlots());
     const LoadingOverheadConfig incomplete{
         LoadingOverheadGroupBinding{memory, std::nullopt}, std::nullopt};
     internal::DList list(false, {100000, 100000}, {}, {}, {});

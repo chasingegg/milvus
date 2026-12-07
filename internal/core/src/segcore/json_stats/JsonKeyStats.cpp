@@ -387,7 +387,7 @@ ReadJsonStatsParquetMetadata(
     token = folly::cancellation_token_merge(
         token, co_await folly::coro::co_current_cancellation_token);
     storage::ThrowIfCancelled(token, "prepare JSON stats footer");
-    storage::LoadAdmissionLease metadata_lease;
+    cachinglayer::LoadAdmissionLease metadata_lease;
     if (use_async) {
         metadata_lease =
             co_await storage::AcquireMetadataLoadSlotAsync(priority, token);

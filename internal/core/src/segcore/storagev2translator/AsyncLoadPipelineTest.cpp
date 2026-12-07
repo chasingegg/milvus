@@ -810,8 +810,8 @@ class AsyncLoadPipelineTest : public ::testing::Test {
         }
     }
 
-    storage::LoadAdmissionController& budget_ =
-        storage::LoadAdmissionController::GetInstance();
+    cachinglayer::LoadAdmissionController& budget_ =
+        cachinglayer::LoadAdmissionController::GetInstance();
     RecordingManualExecutor executor_;
 };
 
@@ -889,8 +889,8 @@ TEST_F(AsyncLoadPipelineTest, LimitsConcurrentChunkReaderOpens) {
 TEST_F(AsyncLoadPipelineTest, ChunkReaderBatchesShareSlotsWithDataLoads) {
     budget_.SetCapacitySlots(2);
     // Fill the byte budget: opening readers only needs the remaining slot.
-    ASSERT_TRUE(
-        budget_.TryAcquire({1024, 1}, storage::LoadAdmissionPriority::High));
+    ASSERT_TRUE(budget_.TryAcquire({1024, 1},
+                                   cachinglayer::LoadAdmissionPriority::High));
     auto release = folly::makeGuard([&] { budget_.Release({1024, 1}); });
     auto first = std::make_shared<FakeReader>(&executor_);
     auto second = std::make_shared<FakeReader>(&executor_);
@@ -921,14 +921,14 @@ TEST_F(AsyncLoadPipelineTest, ChunkReaderBatchesShareSlotsWithDataLoads) {
     second->Complete(1);
     EXPECT_EQ(Get(std::move(b)).size(), 2);
     EXPECT_TRUE(
-        budget_.TryAcquire({0, 1}, storage::LoadAdmissionPriority::High));
+        budget_.TryAcquire({0, 1}, cachinglayer::LoadAdmissionPriority::High));
     budget_.Release({0, 1});
 }
 
 TEST_F(AsyncLoadPipelineTest, ChunkReaderSlotWaitUsesRequestPriority) {
     budget_.SetCapacitySlots(1);
     ASSERT_TRUE(
-        budget_.TryAcquire({0, 1}, storage::LoadAdmissionPriority::High));
+        budget_.TryAcquire({0, 1}, cachinglayer::LoadAdmissionPriority::High));
     auto low = std::make_shared<FakeReader>(&executor_);
     auto high = std::make_shared<FakeReader>(&executor_);
     auto low_task = Start(
@@ -1105,7 +1105,7 @@ TEST_F(AsyncLoadPipelineTest, ClassifiesReadExceptionsAndReleasesBudget) {
             EXPECT_EQ(reader->AsyncCalls(), 1);
             // Probe the full capacity without blocking if a lease leaked.
             const bool acquired = budget_.TryAcquire(
-                {1, 1}, storage::LoadAdmissionPriority::High);
+                {1, 1}, cachinglayer::LoadAdmissionPriority::High);
             EXPECT_TRUE(acquired);
             if (acquired) {
                 budget_.Release({1, 1});
@@ -1145,7 +1145,7 @@ TEST_F(AsyncLoadPipelineTest, ClassifiesFinalizerExceptionsAndReleasesBudget) {
                                     test_case.expected_code);
             EXPECT_EQ(reader->AsyncCalls(), 1);
             const bool acquired = budget_.TryAcquire(
-                {1, 1}, storage::LoadAdmissionPriority::High);
+                {1, 1}, cachinglayer::LoadAdmissionPriority::High);
             EXPECT_TRUE(acquired);
             if (acquired) {
                 budget_.Release({1, 1});
@@ -1690,7 +1690,7 @@ TEST_F(AsyncLoadPipelineTest, ReleasesBudgetWhenStorageFutureFails) {
     ASSERT_EQ(reader->AsyncCalls(), 1);
 
     auto next_budget =
-        budget_.AcquireAsync({1, 1}, storage::LoadAdmissionPriority::High);
+        budget_.AcquireAsync({1, 1}, cachinglayer::LoadAdmissionPriority::High);
     ASSERT_FALSE(next_budget.isReady());
 
     reader->FailDeferredRead();
@@ -1873,7 +1873,7 @@ TEST_F(AsyncLoadPipelineTest, FailsReadBeforeRequestingFinalizationExecutor) {
                                      std::move(options)));
     auto completed_before_io = load.isReady();
     auto next_budget =
-        budget_.AcquireAsync({1, 1}, storage::LoadAdmissionPriority::High);
+        budget_.AcquireAsync({1, 1}, cachinglayer::LoadAdmissionPriority::High);
     auto released_budget_before_io = next_budget.isReady();
 
     if (!completed_before_io) {
@@ -1978,8 +1978,8 @@ TEST_F(AsyncLoadPipelineTest, CapturesContextCancellationBeforeTaskStarts) {
 TEST_F(AsyncLoadPipelineTest,
        HonorsCallerCoroutineCancellationWhileWaitingForBudget) {
     budget_.SetCapacityBytes(1);
-    auto blocker = folly::coro::blockingWait(
-        budget_.AcquireAsync({1, 1}, storage::LoadAdmissionPriority::High));
+    auto blocker = folly::coro::blockingWait(budget_.AcquireAsync(
+        {1, 1}, cachinglayer::LoadAdmissionPriority::High));
     folly::CancellationSource source;
     auto reader = std::make_shared<FakeChunkReader>(&executor_);
     std::vector<CellSpec> cells{{.cid = 0,
@@ -2090,8 +2090,8 @@ TEST_F(AsyncLoadPipelineTest,
     }
     Get(std::move(future));
     EXPECT_EQ(results, (std::vector<int64_t>{2, 0, 1}));
-    auto lease = folly::coro::blockingWait(
-        budget_.AcquireAsync({2, 2}, storage::LoadAdmissionPriority::High));
+    auto lease = folly::coro::blockingWait(budget_.AcquireAsync(
+        {2, 2}, cachinglayer::LoadAdmissionPriority::High));
 }
 
 TEST_F(AsyncLoadPipelineTest, ReadCellsCancelsRefillAndDrainsPeersOnFailure) {
@@ -2122,8 +2122,8 @@ TEST_F(AsyncLoadPipelineTest, ReadCellsCancelsRefillAndDrainsPeersOnFailure) {
     ExpectClassifiedFailure([&] { Get(std::move(future)); },
                             ErrorCode::DataFormatBroken);
     EXPECT_EQ(finalized, 0);
-    auto lease = folly::coro::blockingWait(
-        budget_.AcquireAsync({2, 2}, storage::LoadAdmissionPriority::High));
+    auto lease = folly::coro::blockingWait(budget_.AcquireAsync(
+        {2, 2}, cachinglayer::LoadAdmissionPriority::High));
 }
 
 TEST_F(AsyncLoadPipelineTest, SubmitsOnlyBudgetAdmittedWindowsToLoadExecutor) {
@@ -2223,8 +2223,8 @@ TEST_F(AsyncLoadPipelineTest, SubmitsOnlySlotAdmittedWindowsToLoadExecutor) {
 
 TEST_F(AsyncLoadPipelineTest, RegistersBudgetAdmissionBeforeWindowWorkStarts) {
     budget_.SetCapacityBytes(1);
-    auto blocker = folly::coro::blockingWait(
-        budget_.AcquireAsync({1, 1}, storage::LoadAdmissionPriority::High));
+    auto blocker = folly::coro::blockingWait(budget_.AcquireAsync(
+        {1, 1}, cachinglayer::LoadAdmissionPriority::High));
     folly::ManualExecutor work_executor;
     InlineRecordingExecutor caller_executor;
     auto reader = std::make_shared<FakeChunkReader>(nullptr);
@@ -2251,7 +2251,7 @@ TEST_F(AsyncLoadPipelineTest, RegistersBudgetAdmissionBeforeWindowWorkStarts) {
     EXPECT_EQ(reader->AsyncCalls(), 0);
     blocker.Release();
     auto probe =
-        budget_.AcquireAsync({1, 1}, storage::LoadAdmissionPriority::High);
+        budget_.AcquireAsync({1, 1}, cachinglayer::LoadAdmissionPriority::High);
     EXPECT_FALSE(probe.isReady());
 
     EXPECT_GT(work_executor.drain(), 0);
@@ -2266,8 +2266,8 @@ TEST_F(AsyncLoadPipelineTest, RegistersBudgetAdmissionBeforeWindowWorkStarts) {
 
 TEST_F(AsyncLoadPipelineTest, ReleasesBudgetWhenWindowTaskConstructionFails) {
     budget_.SetCapacityBytes(10);
-    auto running = folly::coro::blockingWait(
-        budget_.AcquireAsync({5, 1}, storage::LoadAdmissionPriority::High));
+    auto running = folly::coro::blockingWait(budget_.AcquireAsync(
+        {5, 1}, cachinglayer::LoadAdmissionPriority::High));
     folly::ManualExecutor work_executor;
     InlineRecordingExecutor caller_executor;
     auto should_throw = std::make_shared<std::atomic<bool>>(false);
@@ -2296,7 +2296,7 @@ TEST_F(AsyncLoadPipelineTest, ReleasesBudgetWhenWindowTaskConstructionFails) {
     ASSERT_TRUE(load.isReady());
     EXPECT_THROW(std::move(load).get(), std::runtime_error);
     auto fitting =
-        budget_.AcquireAsync({5, 1}, storage::LoadAdmissionPriority::High);
+        budget_.AcquireAsync({5, 1}, cachinglayer::LoadAdmissionPriority::High);
     ASSERT_TRUE(fitting.isReady());
     auto fitting_lease = folly::coro::blockingWait(std::move(fitting));
     fitting_lease.Release();
@@ -2306,8 +2306,8 @@ TEST_F(AsyncLoadPipelineTest, ReleasesBudgetWhenWindowTaskConstructionFails) {
 
 TEST_F(AsyncLoadPipelineTest, WaitsForAsyncBudgetBeforeReading) {
     budget_.SetCapacityBytes(1);
-    auto blocker = folly::coro::blockingWait(
-        budget_.AcquireAsync({1, 1}, storage::LoadAdmissionPriority::High));
+    auto blocker = folly::coro::blockingWait(budget_.AcquireAsync(
+        {1, 1}, cachinglayer::LoadAdmissionPriority::High));
     auto reader = std::make_shared<FakeChunkReader>(&executor_);
     std::vector<CellSpec> cells{{.cid = 0,
                                  .file_idx = 0,
@@ -2806,7 +2806,7 @@ TEST_F(AsyncLoadPipelineTest,
     EXPECT_FALSE(finalized);
     EXPECT_FALSE(load.isReady());
     auto next_budget =
-        budget_.AcquireAsync({1, 1}, storage::LoadAdmissionPriority::High);
+        budget_.AcquireAsync({1, 1}, cachinglayer::LoadAdmissionPriority::High);
     EXPECT_FALSE(next_budget.isReady());
 
     EXPECT_GT(io_executor.drain(), 0);
@@ -2864,7 +2864,7 @@ TEST_F(AsyncLoadPipelineTest, HoldsSlotThroughIOFinalization) {
     EXPECT_FALSE(finalized);
     EXPECT_FALSE(load.isReady());
     auto next_budget =
-        budget_.AcquireAsync({0, 1}, storage::LoadAdmissionPriority::High);
+        budget_.AcquireAsync({0, 1}, cachinglayer::LoadAdmissionPriority::High);
     EXPECT_FALSE(next_budget.isReady());
 
     EXPECT_GT(io_executor.drain(), 0);
@@ -2956,7 +2956,7 @@ TEST_F(AsyncLoadPipelineTest,
     EXPECT_FALSE(finalized->load());
     EXPECT_FALSE(load.isReady());
     auto next_budget =
-        budget_.AcquireAsync({1, 1}, storage::LoadAdmissionPriority::High);
+        budget_.AcquireAsync({1, 1}, cachinglayer::LoadAdmissionPriority::High);
     EXPECT_FALSE(next_budget.isReady());
 
     release_io_promise->set_value();
@@ -3162,7 +3162,7 @@ TEST_F(AsyncLoadPipelineTest, SupportsSinglePriorityCustomExecutor) {
 TEST_F(AsyncLoadPipelineTest, HighPriorityAdmissionPassesQueuedLowLoad) {
     budget_.SetCapacityBytes(1);
     auto blocker = folly::coro::blockingWait(
-        budget_.AcquireAsync({1, 1}, storage::LoadAdmissionPriority::Low));
+        budget_.AcquireAsync({1, 1}, cachinglayer::LoadAdmissionPriority::Low));
     std::vector<int64_t> read_order;
     auto low_reader = std::make_shared<FakeChunkReader>(&executor_);
     low_reader->SetOnAsyncCall([&read_order]() { read_order.push_back(1); });
@@ -3199,8 +3199,8 @@ TEST_F(AsyncLoadPipelineTest, HighPriorityAdmissionPassesQueuedLowLoad) {
 
 TEST_F(AsyncLoadPipelineTest, CancelsWhileWaitingForBudget) {
     budget_.SetCapacityBytes(1);
-    auto blocker = folly::coro::blockingWait(
-        budget_.AcquireAsync({1, 1}, storage::LoadAdmissionPriority::High));
+    auto blocker = folly::coro::blockingWait(budget_.AcquireAsync(
+        {1, 1}, cachinglayer::LoadAdmissionPriority::High));
     folly::CancellationSource source;
     OpContext ctx(source.getToken());
     auto reader = std::make_shared<FakeChunkReader>(&executor_);
