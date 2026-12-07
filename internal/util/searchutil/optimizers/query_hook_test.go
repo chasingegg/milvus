@@ -43,7 +43,9 @@ func (suite *QueryHookSuite) TestOptimizeSearchParam() {
 		paramtable.Get().Save(paramtable.Get().AutoIndexConfig.Enable.Key, "true")
 		mockHook := mock_optimizers.NewMockQueryHook(suite.T())
 		mockHook.EXPECT().Run(mock.Anything).Run(func(params map[string]any) {
-			params[common.TopKKey] = int64(50)
+			if params[common.WithOptimizeKey].(bool) {
+				params[common.TopKKey] = int64(50)
+			}
 			params[common.SearchParamKey] = `{"param": 2}`
 			params[common.RecallEvalKey] = true
 		}).Return(nil)
