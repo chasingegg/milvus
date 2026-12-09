@@ -3318,7 +3318,7 @@ TEST(ExternalTakeAccessMode, SearchRejectRemoteVectorOutputReturnsFalse) {
 // because storage/Util.cpp requires additional runtime initialization that
 // the standalone test binary does not provide.
 // The LIST/FixedSizeList/passthrough/error paths are covered by the
-// integration test that exercises GetFieldDatasFromManifest end-to-end.
+// integration test that exercises manifest field loading end-to-end.
 
 // ============================================================
 // Tests for GetExternalColumnNames
@@ -4867,7 +4867,7 @@ TEST(InjectExtfsAllowlist, BrokerIamPolicyAndLegacyAliases) {
                 EXPECT_EQ(config->use_iam, iam);
                 EXPECT_TRUE(config->IsAwsCredentialBrokerEnabled());
                 EXPECT_EQ(config->credential_endpoint, endpoint);
-                EXPECT_FALSE(config->s3_use_crt);
+                EXPECT_TRUE(config->s3_use_crt);
                 EXPECT_EQ(static_cast<uint32_t>(config->talon_mode), mode);
                 EXPECT_EQ(config->talon_coordinator, "talon:1234");
                 spec["extfs"]["credential_endpoint"] = endpoint + "/other";
@@ -4920,8 +4920,7 @@ TEST(InjectExtfsAllowlist, NonBrokerRetainsTalonMode) {
         EXPECT_EQ(std::get<std::string>(props.at("extfs.42.talon.coordinator")),
                   "talon:1234");
         EXPECT_EQ(props.count("extfs.42.credential_endpoint"), 0u);
-        EXPECT_EQ(std::get<std::string>(props.at("extfs.42.s3.use_crt")),
-                  "false");
+        EXPECT_EQ(props.count("extfs.42.s3.use_crt"), 0u);
     }
 }
 

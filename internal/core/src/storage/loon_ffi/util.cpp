@@ -512,7 +512,6 @@ MakeInternalProperties(
             result->erase(key);
         }
     }
-    (*result)[PROPERTY_FS_S3_USE_CRT] = false;
     if (!result->contains(PROPERTY_FS_S3_CRT_QUEUE_SIZES)) {
         (*result)[PROPERTY_FS_S3_CRT_QUEUE_SIZES] =
             milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
@@ -770,9 +769,6 @@ InjectExternalSpecProperties(
     const milvus::storage::ExternalIopsConfig& iops_config) {
     std::string extfs_prefix = std::string(PROPERTY_EXTFS_PREFIX) +
                                std::to_string(collection_id) + ".";
-
-    // External origin filesystems retain the same SDK backend as internal I/O.
-    properties[extfs_prefix + "s3.use_crt"] = std::string("false");
 
     // Only set registered boolean defaults. Storage has no fs.anonymous key.
     for (const auto& [name, is_bool] : kExtfsFields) {
