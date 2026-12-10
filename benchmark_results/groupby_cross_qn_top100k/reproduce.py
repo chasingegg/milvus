@@ -59,8 +59,8 @@ def build(work, name, package):
                     "-gcflags=all=-N -l", "-o", str(work / name), "./" + package], cwd=ROOT, check=True)
 
 
-def benchmark(work, train):
-    env = dict(os.environ, GROUP_BENCH_DIR=str(work), GROUP_BENCH_TRAIN=str(train))
+def benchmark(work, train, compare_updates=False):
+    env = dict(os.environ, GROUP_BENCH_DIR=str(work), GROUP_BENCH_TRAIN=str(train), GROUP_COMPARE_UPDATES="1" if compare_updates else "0")
     cpus = sorted(os.sched_getaffinity(0))
     workers = []
     try:
@@ -88,21 +88,22 @@ def benchmark(work, train):
                 worker.wait()
 
 
-def summarize(work, truth):
+def summarize(work, truth, compare_updates=False):
     with (work / "results.jsonl").open() as src, (work / "runs.csv").open("w") as dst:
         writer = csv.writer(dst, lineterminator="\n")
         writer.writerow(["query_row", "repetition", "mode", "latency_ms", "unique_groups", "group_recall",
                          "best_id_recall", "response_bytes", "next_requests_by_qn", "last_refill_quota_by_qn",
-                         "response_bytes_by_qn"])
+                         "response_bytes_by_qn"] + (["frame_credits", "retained_rows", "request_bytes", "total_payload_bytes"] if compare_updates else []))
         for line in src:
             row = json.loads(line)
             ids = np.array(row["ids"])
             expected = truth[row["q"]]
             groups = np.unique(ids // 4)
-            writer.writerow([QUERIES[row["q"]], row["rep"] + 1, "cross_qn" if row["mode"] else "qn_local",
+            mode = ("delta" if row["mode"] else "snapshot") if compare_updates else ("cross_qn" if row["mode"] else "qn_local")
+            writer.writerow([QUERIES[row["q"]], row["rep"] + 1, mode,
                              row["ms"], len(groups), len(np.intersect1d(groups, expected // 4)) / K,
                              len(np.intersect1d(ids, expected)) / K, sum(row["bytes"]),
-                             *[" ".join(map(str, row[k])) for k in ("next", "quota", "bytes")]])
+                             *[" ".join(map(str, row[k])) for k in ("next", "quota", "bytes")]] + ([sum(row["credits"]), sum(row["retained"]), sum(row["request_bytes"]), sum(row["request_bytes"])+sum(row["bytes"])] if compare_updates else []))
 
 
 if __name__ == "__main__":
@@ -110,12 +111,13 @@ if __name__ == "__main__":
     parser.add_argument("train", type=Path)
     parser.add_argument("test", type=Path)
     parser.add_argument("--scratch", type=Path, help="parent directory for a new benchmark run")
+    parser.add_argument("--compare-updates", action="store_true", help="compare the snapshot and delta protocols with identical distributed quotas")
     args = parser.parse_args()
     work = Path(tempfile.mkdtemp(prefix="groupby-qn-", dir=args.scratch)).resolve()
     print(work, flush=True)
     truth = prepare(work, args.train, args.test)
     build(work, "worker", "internal/views/viewquery")
     build(work, "proxy", "internal/views/queryclient")
-    benchmark(work, args.train.resolve())
-    summarize(work, truth)
+    benchmark(work, args.train.resolve(), args.compare_updates)
+    summarize(work, truth, args.compare_updates)
     print(work / "runs.csv")

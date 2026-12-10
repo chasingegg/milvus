@@ -156,6 +156,7 @@ StrictGroupSearchInfo(const SearchInfo& original, int64_t remaining_topk) {
     info.group_size_ = 1;
     info.max_group_size_ = 0;
     info.group_by_iterator_batch_size_ = 0;
+    info.group_by_iterator_prefetch_ = false;
     info.strict_group_size_ = false;
     info.iterative_filter_execution = false;
     info.iterator_v2_info_.reset();

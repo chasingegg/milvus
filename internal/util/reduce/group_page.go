@@ -68,9 +68,12 @@ type groupPageRPC struct {
 	closeErr           error
 	quota, maximum, nq int64
 	started            bool
-	initialPage        *GroupPage
-	output             []*internalpb.SearchResults
-	draining           bool
+	acceptUpdates      bool
+	// Only a completed update can become a reference base for the next quota.
+	previous    []*internalpb.SearchResults
+	initialPage *GroupPage
+	output      []*internalpb.SearchResults
+	draining    bool
 }
 
 func (s *groupPageRPC) Page(target int64) (*GroupPage, error) {
@@ -115,11 +118,12 @@ func (s *groupPageRPC) readPage(target int64) (*GroupPage, error) {
 	}
 	first := !s.started
 	s.started = true
+	updating := false
 	page := &GroupPage{}
 	for {
 		response, err := s.client.Recv()
 		// Old workers ignore the optional quota and finish their complete result.
-		if errors.Is(err, io.EOF) && first {
+		if errors.Is(err, io.EOF) && first && !updating {
 			return page, nil
 		}
 		if errors.Is(err, io.EOF) {
@@ -128,13 +132,37 @@ func (s *groupPageRPC) readPage(target int64) (*GroupPage, error) {
 		if err != nil {
 			return nil, err
 		}
-		if chunk := response.GetChunk(); chunk != nil {
+		end := response.GetGroupPageEnd()
+		if frame := response.GetGroupUpdate(); frame != nil {
+			if !s.acceptUpdates || (!updating && len(page.Chunks) != 0) || len(frame.Blocks) == 0 {
+				return nil, merr.WrapErrServiceInternalMsg("unexpected group update frame")
+			}
+			updating = true
+			if err := applyGroupBlocks(page, s.previous, frame); err != nil {
+				return nil, err
+			}
+			if frame.End == nil {
+				s.sendMu.Lock()
+				err := s.client.Send(&viewpb.SearchOnViewStreamRequest{Payload: &viewpb.SearchOnViewStreamRequest_NextGroupFrame{NextGroupFrame: true}})
+				s.sendMu.Unlock()
+				if err != nil && !errors.Is(err, io.EOF) {
+					return nil, err
+				}
+				continue
+			}
+			end = frame.End
+		} else if updating || s.previous != nil {
+			return nil, merr.WrapErrServiceInternalMsg("group update missing continuation frame")
+		} else if chunk := response.GetChunk(); chunk != nil {
 			page.Chunks = append(page.Chunks, chunk)
 			continue
 		}
-		end := response.GetGroupPageEnd()
 		if end == nil || int64(len(end.HasMore)) != s.nq || len(end.NextScores) != len(end.HasMore) {
 			return nil, merr.WrapErrServiceInternalMsg("invalid group cursor page boundary")
+		}
+		if updating {
+			s.previous = page.Chunks
+			page.Chunks = groupPageReadView(s.previous)
 		}
 		page.End = end
 		return page, nil

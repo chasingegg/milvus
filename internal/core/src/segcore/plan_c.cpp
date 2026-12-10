@@ -161,13 +161,16 @@ GetGroupSize(CSearchPlan plan) {
 }
 
 bool
-ConfigureGroupByIteration(CSearchPlan plan, int64_t segment_count) {
+ConfigureGroupByIteration(CSearchPlan plan,
+                          int64_t segment_count,
+                          bool prefetch) {
     auto& info =
         static_cast<milvus::query::Plan*>(plan)->plan_node_->search_info_;
     if (!info.has_group_by() || segment_count <= 1 || info.topk_ <= 1) {
         info.group_by_iterator_batch_size_ = 0;
         return false;
     }
+    info.group_by_iterator_prefetch_ = prefetch;
     info.group_by_iterator_batch_size_ = 1 + (info.topk_ - 1) / segment_count;
     return true;
 }

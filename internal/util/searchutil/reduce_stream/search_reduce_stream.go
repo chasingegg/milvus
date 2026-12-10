@@ -116,26 +116,39 @@ func (b *orderedChildBuffer) accept(chunk *internalpb.SearchResults, nq, topK in
 		return nil, err
 	}
 
+	hitCount, err := searchChunkRowCount(data)
+	if err != nil {
+		return nil, err
+	}
+	b.bufferRows(chunk, data, hitCount)
+	return data, nil
+}
+
+func searchChunkRowCount(data *schemapb.SearchResultData) (int, error) {
 	hitCount := typeutil.GetSizeOfIDs(data.GetIds())
 	if len(data.GetScores()) != hitCount {
-		return nil, merr.WrapErrServiceInternalMsg("Search Chunk score count %d does not match hit count %d", len(data.GetScores()), hitCount)
+		return 0, merr.WrapErrServiceInternalMsg("Search Chunk score count %d does not match hit count %d", len(data.GetScores()), hitCount)
 	}
 
 	totalTopK := int64(0)
 	for _, count := range data.GetTopks() {
 		if count < 0 {
-			return nil, merr.WrapErrServiceInternalMsg("Search Chunk contains a negative per-query hit count %d", count)
+			return 0, merr.WrapErrServiceInternalMsg("Search Chunk contains a negative per-query hit count %d", count)
 		}
 		totalTopK += count
 	}
 	if totalTopK != int64(hitCount) {
-		return nil, merr.WrapErrServiceInternalMsg("Search Chunk Topks total %d does not match hit count %d", totalTopK, hitCount)
+		return 0, merr.WrapErrServiceInternalMsg("Search Chunk Topks total %d does not match hit count %d", totalTopK, hitCount)
 	}
 
+	return hitCount, nil
+}
+
+func (b *orderedChildBuffer) bufferRows(chunk *internalpb.SearchResults, data *schemapb.SearchResultData, hitCount int) {
 	b.units = make([]searchReduceUnit, 0, hitCount)
 	b.cursor = 0
 	if hitCount == 0 {
-		return data, nil
+		return
 	}
 	groupFields := data.GetGroupByFieldValues()
 	if len(groupFields) == 0 && data.GetGroupByFieldValue() != nil {
@@ -154,7 +167,6 @@ func (b *orderedChildBuffer) accept(chunk *internalpb.SearchResults, nq, topK in
 			rowIndex++
 		}
 	}
-	return data, nil
 }
 
 func decodeChunk(chunk *internalpb.SearchResults, nq, topK int64) (*schemapb.SearchResultData, error) {

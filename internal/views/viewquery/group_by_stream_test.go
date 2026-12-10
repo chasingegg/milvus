@@ -213,6 +213,7 @@ func compareGroupByStream(t *testing.T, ts *executiontest.Segments, nq, topk, gr
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	quota := max(int64(1), min(int64(8), topk/4))
+	viewRequest.AcceptGroupUpdates = true
 	ctx, cursor := groupcursor.Open(ctx, quota)
 	defer cursor.Close()
 	ctx = context.WithValue(ctx, searchStreamContextKey{}, true)

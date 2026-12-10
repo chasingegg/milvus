@@ -18,6 +18,7 @@
 
 #include <gtest/gtest.h>
 
+#include "exec/operator/search-groupby/GroupCandidateReader.h"
 #include "segcore/Utils.h"
 
 namespace milvus::exec {
@@ -138,6 +139,67 @@ TEST(GroupByPageDemand, PropagatesCancellationDuringMerge) {
         FAIL() << "Expected cancellation before selecting more pages";
     } catch (const SegcoreError& error) {
         EXPECT_EQ(error.get_error_code(), ErrorCode::FollyCancel);
+    }
+}
+
+// Demand is a bound on work, even when the iterator has many more hits.
+TEST(GroupByPageDemand, PrefetchPreservesOrderAndNeverExceedsGrantedDemand) {
+    class CountingIterator final : public VectorIterator {
+     public:
+        bool
+        HasNext() override {
+            return read < 10000;
+        }
+        std::optional<std::pair<int64_t, float>>
+        Next() override {
+            return std::pair<int64_t, float>{read++, 1};
+        }
+        int64_t read = 0;
+    } iterator;
+    for (const int64_t demand : {0, 1, 1024, 1025, 2050, 1777, 3100, 4000}) {
+        auto first = iterator.read;
+        const auto available = std::min<int64_t>(demand, 10000 - first);
+        {
+            GroupCandidateReader reader(iterator, nullptr);
+            for (int64_t i = 0; i < available; ++i) {
+                auto next = reader.Next(demand - i);
+                ASSERT_TRUE(next.has_value());
+                EXPECT_EQ(next->first, first + i);
+            }
+            if (demand > available) {
+                EXPECT_FALSE(reader.Next(demand - available).has_value());
+            }
+        }
+        EXPECT_EQ(iterator.read, first + available);
+    }
+}
+
+TEST(GroupByPageDemand, SurfacesFailedPrefetchWhenTheCurrentBlockDrains) {
+    class FailingIterator final : public VectorIterator {
+     public:
+        bool
+        HasNext() override {
+            return true;
+        }
+        std::optional<std::pair<int64_t, float>>
+        Next() override {
+            if (read == 1200) {
+                throw SegcoreError(ErrorCode::FollyCancel,
+                                   "cancelled candidate pull");
+            }
+            return std::pair<int64_t, float>{read++, 1};
+        }
+        int64_t read = 0;
+    } iterator;
+    GroupCandidateReader reader(iterator, nullptr);
+    for (int64_t i = 0; i < 1024; ++i) {
+        EXPECT_EQ(reader.Next(3000 - i)->first, i);
+    }
+    try {
+        reader.Next(3000 - 1024);
+        FAIL() << "prefetched failure lost";
+    } catch (const SegcoreError& e) {
+        EXPECT_EQ(e.get_error_code(), ErrorCode::FollyCancel);
     }
 }
 }  // namespace

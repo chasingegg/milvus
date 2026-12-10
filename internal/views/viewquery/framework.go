@@ -168,7 +168,7 @@ func (f *coordinator) search(ctx context.Context, req *viewpb.SearchOnViewReques
 			if cursor != nil {
 				quota = cursor.Initial
 			}
-			prepared.ConfigureGroupIteration(len(reads.Segments), quota)
+			prepared.ConfigureGroupIteration(len(reads.Segments), quota, quota > 0 && req.GetAcceptGroupUpdates())
 		}
 		inputs = append(inputs, sq.SearchSegmentsInput{Reads: reads, Plan: plan, Prepared: prepared})
 		indices = append(indices, i)
