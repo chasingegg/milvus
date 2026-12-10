@@ -135,30 +135,53 @@ func (s *Framework) SearchOnViewStream(stream viewpb.ViewQueryService_SearchOnVi
 	}
 	chunkBytes := int(request.GetStreamChunkBytes())
 	result := response.GetLegacyResults()
+	var encoder searchreducestream.GroupUpdateEncoder
 	for {
-		split := searchreducestream.SplitSearchResult
-		if cursor != nil && cursor.Next != nil {
-			split = searchreducestream.SplitGroupPage
-		}
-		chunks, err := split(result, chunkBytes)
-		if err != nil {
-			return status.Errorf(codes.Internal, "split SearchOnView result: %v", err)
-		}
-		for _, chunk := range chunks {
-			if err := stream.Send(&viewpb.SearchOnViewStreamResponse{
-				Payload: &viewpb.SearchOnViewStreamResponse_Chunk{Chunk: chunk},
+		if cursor != nil && cursor.Next != nil && request.GetAcceptGroupUpdates() {
+			firstFrame := true
+			if err := encoder.Send(cursor.Context, result, quota, cursor.End, chunkBytes, func(frame *viewpb.GroupByUpdate) error {
+				if !firstFrame {
+					command, err := recvGroupCommand(cursor.Context, stream)
+					if err != nil {
+						return err
+					}
+					if !command.GetNextGroupFrame() {
+						return merr.WrapErrServiceInternalMsg("expected a group frame credit")
+					}
+				}
+				firstFrame = false
+				return stream.Send(&viewpb.SearchOnViewStreamResponse{Payload: &viewpb.SearchOnViewStreamResponse_GroupUpdate{GroupUpdate: frame}})
 			}); err != nil {
+				if errors.Is(err, io.EOF) {
+					return nil
+				}
 				return err
 			}
-		}
-		if cursor == nil || cursor.Next == nil {
-			return nil
-		}
-		if quota < legacyRequest.GetTopk() {
-			reduce.MarkGroupPageBoundary(cursor.End, chunks, quota)
-		}
-		if err := stream.Send(&viewpb.SearchOnViewStreamResponse{Payload: &viewpb.SearchOnViewStreamResponse_GroupPageEnd{GroupPageEnd: cursor.End}}); err != nil {
-			return err
+		} else {
+			split := searchreducestream.SplitSearchResult
+			if cursor != nil && cursor.Next != nil {
+				split = searchreducestream.SplitGroupPage
+			}
+			chunks, err := split(result, chunkBytes)
+			if err != nil {
+				return status.Errorf(codes.Internal, "split SearchOnView result: %v", err)
+			}
+			for _, chunk := range chunks {
+				if err := stream.Send(&viewpb.SearchOnViewStreamResponse{
+					Payload: &viewpb.SearchOnViewStreamResponse_Chunk{Chunk: chunk},
+				}); err != nil {
+					return err
+				}
+			}
+			if cursor == nil || cursor.Next == nil {
+				return nil
+			}
+			if quota < legacyRequest.GetTopk() {
+				reduce.MarkGroupPageBoundary(cursor.End, chunks, quota)
+			}
+			if err := stream.Send(&viewpb.SearchOnViewStreamResponse{Payload: &viewpb.SearchOnViewStreamResponse_GroupPageEnd{GroupPageEnd: cursor.End}}); err != nil {
+				return err
+			}
 		}
 		if !slices.Contains(cursor.End.HasMore, true) {
 			return nil

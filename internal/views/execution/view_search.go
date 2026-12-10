@@ -40,7 +40,7 @@ func (p *PreparedViewSearch) Release() { p.request.Delete() }
 
 // ConfigureGroupIteration runs before the plan is shared by segment scan workers.
 // A scoring chain requires its full candidate set before changing scores.
-func (p *PreparedViewSearch) ConfigureGroupIteration(segmentCount int, quota int64) bool {
+func (p *PreparedViewSearch) ConfigureGroupIteration(segmentCount int, quota int64, prefetch bool) bool {
 	if p.stagedRefine || p.chains == nil || p.chains.l0 != nil || p.chains.l1 != nil {
 		return false
 	}
@@ -48,7 +48,7 @@ func (p *PreparedViewSearch) ConfigureGroupIteration(segmentCount int, quota int
 	if quota > 0 && quota < k {
 		segmentCount *= int(1 + (k-1)/quota)
 	}
-	p.iterateGroups = p.request.Plan().ConfigureGroupByIteration(segmentCount)
+	p.iterateGroups = p.request.Plan().ConfigureGroupByIteration(segmentCount, prefetch)
 	return p.iterateGroups
 }
 

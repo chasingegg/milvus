@@ -43,22 +43,41 @@ import (
 
 var distDir = os.Getenv("GROUP_BENCH_DIR")
 
-type benchRPCStat struct{ next, bytes, quota atomic.Int64 }
+type benchRPCStat struct {
+	next, bytes, quota, credits, retained, requestBytes atomic.Int64
+	snapshot                                            atomic.Bool
+}
 type benchClientStream struct {
 	grpc.ClientStream
 	stat *benchRPCStat
 }
 
 func (s *benchClientStream) SendMsg(m any) error {
+	if r, ok := m.(*viewpb.SearchOnViewStreamRequest); ok && r.GetNextGroupFrame() {
+		s.stat.credits.Add(1)
+	}
 	if r, ok := m.(*viewpb.SearchOnViewStreamRequest); ok && r.GetNextGroupQuota() > 0 {
 		s.stat.next.Add(1)
 		s.stat.quota.Store(r.GetNextGroupQuota())
 	}
-	return s.ClientStream.SendMsg(m)
+	err := s.ClientStream.SendMsg(m)
+	if msg, ok := m.(proto.Message); err == nil && ok {
+		s.stat.requestBytes.Add(int64(proto.Size(msg)))
+	}
+	return err
 }
 func (s *benchClientStream) RecvMsg(m any) error {
 	err := s.ClientStream.RecvMsg(m)
 	if err == nil {
+		if response, ok := m.(*viewpb.SearchOnViewStreamResponse); ok {
+			var kept int64
+			for _, block := range response.GetGroupUpdate().GetBlocks() {
+				kept += int64(block.GetRetained().GetCount())
+			}
+			if kept > 0 {
+				s.stat.retained.Add(kept)
+			}
+		}
 		if r, ok := m.(proto.Message); ok {
 			s.stat.bytes.Add(int64(proto.Size(r)))
 		}
@@ -108,7 +127,12 @@ func TestRealGroupProxy(t *testing.T) {
 		return &viewpb.GetQueryPlanResponse{Plan: p}, nil
 	}}
 	rpc := &legacyServiceClient{searchOnViewStream: func(ctx context.Context, node qviews.WorkNode, r *viewpb.SearchOnViewRequest) (sr.ReduceStream, error) {
-		return reduce.NewSearchGRPCReduceStream(ctx, clients[node.(qviews.QueryNode).ID-1], r)
+		i := node.(qviews.QueryNode).ID - 1
+		if stats[i].snapshot.Load() {
+			// Exercise the original PR protocol and native pull policy.
+			r.AcceptGroupUpdates = false
+		}
+		return reduce.NewSearchGRPCReduceStream(ctx, clients[i], r)
 	}}
 	proxy := NewLegacyViewQueryClient(ViewQueryClientConfig{MaxRetries: 1}, planner, rpc, &legacyResolver{vchannels: channels})
 	defer proxy.Close()
@@ -116,7 +140,13 @@ func TestRealGroupProxy(t *testing.T) {
 	require.NoError(t, err)
 	defer f.Close()
 	encoder := json.NewEncoder(f)
-	for rep := -1; rep < 3; rep++ {
+	compareUpdates := os.Getenv("GROUP_COMPARE_UPDATES") == "1"
+	repetitions := 3
+	if compareUpdates {
+		// Give each protocol three first and three second runs per query.
+		repetitions = 6
+	}
+	for rep := -1; rep < repetitions; rep++ {
 		for q := 0; q < 6; q++ {
 			val := queries[8+q*768*4 : 8+(q+1)*768*4]
 			req.PlaceholderGroup, err = proto.Marshal(&commonpb.PlaceholderGroup{Placeholders: []*commonpb.PlaceholderValue{{Tag: "$0", Type: commonpb.PlaceholderType_FloatVector, Values: [][]byte{val}}}})
@@ -128,9 +158,13 @@ func TestRealGroupProxy(t *testing.T) {
 					stats[i].next.Store(0)
 					stats[i].bytes.Store(0)
 					stats[i].quota.Store(0)
+					stats[i].credits.Store(0)
+					stats[i].retained.Store(0)
+					stats[i].requestBytes.Store(0)
+					stats[i].snapshot.Store(compareUpdates && !mode)
 				}
 				var baseline *mockey.Mocker
-				if !mode {
+				if !mode && !compareUpdates {
 					baseline = mockey.Mock(groupedCursorRequest).Return(false).Build()
 				}
 				start := time.Now()
@@ -165,11 +199,20 @@ func TestRealGroupProxy(t *testing.T) {
 				if rep >= 0 {
 					record := map[string]any{"q": q, "rep": rep, "mode": mode, "ms": ms, "count": len(ids)}
 					record["ids"] = ids
-					var more, bytes, quotas []int64
+					var more, bytes, quotas, credits, retained, requestBytes []int64
 					for i := range stats {
+						requestBytes = append(requestBytes, stats[i].requestBytes.Load())
+						credits = append(credits, stats[i].credits.Load())
+						retained = append(retained, stats[i].retained.Load())
 						more = append(more, stats[i].next.Load())
 						bytes = append(bytes, stats[i].bytes.Load())
 						quotas = append(quotas, stats[i].quota.Load())
+					}
+					if compareUpdates {
+						record["comparison"] = "updates"
+						record["request_bytes"] = requestBytes
+						record["credits"] = credits
+						record["retained"] = retained
 					}
 					record["next"] = more
 					record["bytes"] = bytes

@@ -402,7 +402,9 @@ func (s *shardViewQueryClient) SearchStreams(
 						}
 					}
 					stream, err := s.queryServiceClient.SearchOnViewStream(workerContexts[index], node, &viewpb.SearchOnViewRequest{
-						InitialGroupQuota: initialQuota, LegacyReq: workerRequest, SegmentSelection: segmentSelection, ShardId: shardID.IntoProto(),
+						InitialGroupQuota:  initialQuota,
+						AcceptGroupUpdates: initialQuota > 0,
+						LegacyReq:          workerRequest, SegmentSelection: segmentSelection, ShardId: shardID.IntoProto(),
 						Version: plan.Version, Mvcc: plan.GetMvcc(), StreamChunkBytes: int64(chunkBytes), ExecutionOptions: stage.options,
 					})
 					if err != nil {

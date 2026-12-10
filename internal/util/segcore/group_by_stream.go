@@ -34,8 +34,8 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-func (plan *SearchPlan) ConfigureGroupByIteration(segmentCount int) bool {
-	return bool(C.ConfigureGroupByIteration(plan.cSearchPlan, C.int64_t(segmentCount)))
+func (plan *SearchPlan) ConfigureGroupByIteration(segmentCount int, prefetch bool) bool {
+	return bool(C.ConfigureGroupByIteration(plan.cSearchPlan, C.int64_t(segmentCount), C.bool(prefetch)))
 }
 
 // A child owns one native segment cursor for the duration of a QN reduce. Recv

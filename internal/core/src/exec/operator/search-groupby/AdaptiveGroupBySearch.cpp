@@ -24,6 +24,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "exec/operator/search-groupby/GroupCandidateReader.h"
 #include "exec/operator/search-groupby/SearchGroupByOperator.h"
 #include "folly/ScopeGuard.h"
 #include "query/PlanImpl.h"
@@ -108,11 +109,13 @@ class AdaptiveGroupByIterator final : public GroupBySearchIterator {
  public:
     AdaptiveGroupByIterator(const SearchInfo& info,
                             int64_t num_queries,
+                            std::unique_ptr<OpContext> scalar_context,
                             std::shared_ptr<MultiFieldDataGetter> getter,
                             const segcore::SegmentInternalInterface& segment,
                             const segcore::SegmentReadSnapshot* snapshot,
                             bool use_json_stats)
         : info_(info),
+          scalar_context_(std::move(scalar_context)),
           getter_(std::move(getter)),
           queries_(num_queries),
           segment_(segment),
@@ -148,6 +151,22 @@ class AdaptiveGroupByIterator final : public GroupBySearchIterator {
            bool normalize_scores) override {
         AssertInfo(limits.size() == queries_.size(),
                    "adaptive group-by query count mismatch");
+        if (scalar_context_) {
+            scalar_context_->cancellation_token =
+                op_context->cancellation_token;
+            scalar_context_->trace_context = op_context->trace_context;
+            scalar_context_->trace_span = op_context->trace_span;
+        }
+        auto record_scalar_reads = folly::makeGuard([&] {
+            if (scalar_context_) {
+                op_context->storage_usage.scanned_cold_bytes.fetch_add(
+                    scalar_context_->storage_usage.scanned_cold_bytes.exchange(
+                        0));
+                op_context->storage_usage.scanned_total_bytes.fetch_add(
+                    scalar_context_->storage_usage.scanned_total_bytes.exchange(
+                        0));
+            }
+        });
         const float sign = PositivelyRelated(info_.metric_type_) ? 1.0F : -1.0F;
         const bool strict = info_.strict_group_size_ && info_.group_size_ > 1;
         const auto phase1_budget =
@@ -162,16 +181,31 @@ class AdaptiveGroupByIterator final : public GroupBySearchIterator {
             state.counts.reserve(capacity);
             state.rows.reserve(capacity);
             const auto& iterator = result.vector_iterators_->at(query);
+            std::optional<GroupCandidateReader> reader;
+            if (info_.group_by_iterator_prefetch_ && normalize_scores) {
+                reader.emplace(*iterator, op_context);
+            }
             auto read_candidate =
-                [&]() -> std::optional<std::pair<int64_t, float>> {
+                [&](bool frontier) -> std::optional<std::pair<int64_t, float>> {
                 segcore::CheckCancellation(op_context, 0, "adaptive group-by");
-                if (!iterator->HasNext()) {
+                std::optional<std::pair<int64_t, float>> candidate;
+                if (reader) {
+                    auto demand = frontier ? 1 : limit - GroupCount(query);
+                    if (!frontier && phase1_budget > 0) {
+                        demand = std::min(
+                            demand, phase1_budget - state.phase1_candidates);
+                    }
+                    candidate = reader->Next(demand);
+                } else if (iterator->HasNext()) {
+                    candidate = iterator->Next();
+                    AssertInfo(
+                        candidate.has_value(),
+                        "adaptive group-by iterator returned no candidate");
+                }
+                if (!candidate) {
                     state.exhausted = true;
                     return std::nullopt;
                 }
-                const auto candidate = iterator->Next();
-                AssertInfo(candidate.has_value(),
-                           "adaptive group-by iterator returned no candidate");
                 const auto [offset, distance] = *candidate;
                 AssertInfo(
                     offset >= 0 && offset < result.total_data_cnt_,
@@ -188,7 +222,7 @@ class AdaptiveGroupByIterator final : public GroupBySearchIterator {
                 segcore::CheckCancellation(op_context, 0, "adaptive group-by");
                 auto candidate =
                     state.pending ? std::exchange(state.pending, std::nullopt)
-                                  : read_candidate();
+                                  : read_candidate(false);
                 if (!candidate) {
                     break;
                 }
@@ -222,7 +256,7 @@ class AdaptiveGroupByIterator final : public GroupBySearchIterator {
             }
             if (GroupCount(query) < info_.topk_ && !state.exhausted &&
                 !state.strict_complete && !state.pending) {
-                state.pending = read_candidate();
+                state.pending = read_candidate(true);
             }
             auto closer = [sign](const auto& left, const auto& right) {
                 if (left.distance != right.distance) {
@@ -340,6 +374,7 @@ class AdaptiveGroupByIterator final : public GroupBySearchIterator {
     }
 
     SearchInfo info_;
+    std::unique_ptr<OpContext> scalar_context_;
     std::shared_ptr<MultiFieldDataGetter> getter_;
     std::vector<QueryState> queries_;
     const segcore::SegmentInternalInterface& segment_;
@@ -560,8 +595,24 @@ InitializeAdaptiveGroupBy(SearchResult& result,
                           OpContext* op_context,
                           const segcore::SegmentReadSnapshot* snapshot,
                           bool use_json_stats) {
+    // ANN prefetch and scalar grouping can enter storage concurrently. Each
+    // needs its own tracing slot while reading the same pinned segment state.
+    std::unique_ptr<OpContext> scalar_context;
+    if (info.group_by_iterator_prefetch_ && op_context) {
+        scalar_context = std::make_unique<OpContext>(
+            op_context->cancellation_token, op_context->sequence_id);
+        scalar_context->runtime_load_priority =
+            op_context->runtime_load_priority;
+        scalar_context->coload_fields = op_context->coload_fields;
+        scalar_context->pinned_segment_state = op_context->pinned_segment_state;
+        scalar_context->pinned_state_owner = op_context->pinned_state_owner;
+        scalar_context->build_id = op_context->build_id;
+        scalar_context->trace_context = op_context->trace_context;
+        scalar_context->trace_span = op_context->trace_span;
+    }
+    auto* getter_context = scalar_context ? scalar_context.get() : op_context;
     auto getter =
-        std::make_shared<MultiFieldDataGetter>(op_context,
+        std::make_shared<MultiFieldDataGetter>(getter_context,
                                                segment,
                                                info.group_by_field_ids_,
                                                info.json_path_,
@@ -572,6 +623,7 @@ InitializeAdaptiveGroupBy(SearchResult& result,
     result.group_by_iterator_ =
         std::make_shared<AdaptiveGroupByIterator>(info,
                                                   result.total_nq_,
+                                                  std::move(scalar_context),
                                                   std::move(getter),
                                                   segment,
                                                   snapshot,

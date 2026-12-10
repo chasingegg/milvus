@@ -69,6 +69,7 @@ struct SearchInfo {
     // group_size_ mean group_size_; use KeptGroupSize().
     int64_t max_group_size_{0};
     int64_t group_by_iterator_batch_size_{0};
+    bool group_by_iterator_prefetch_{false};
     bool strict_group_size_{false};
     StrictGroupStrategy strict_group_strategy_{StrictGroupStrategy::PerGroup};
     int64_t strict_group_phase1_candidate_weight_{0};
