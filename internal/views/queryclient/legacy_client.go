@@ -319,6 +319,8 @@ func (c *legacyClient) searchStream(ctx context.Context, req *LegacySearchReques
 		}
 		if req.Req.GetIsAdvanced() && (req.Req.GetGroupByFieldId() > 0 || len(req.Req.GetGroupByFieldIds()) > 0 || request.GetGroupByFieldId() > 0 || len(request.GetGroupByFieldIds()) > 0) {
 			finalStreams[index], err = searchreducestream.NewHybridGroupReduceStream(request, children, chunkBytes)
+		} else if groupedCursorRequest(req.Req) {
+			finalStreams[index] = searchreducestream.NewGroupPageReducer(request, children, chunkBytes, false)
 		} else {
 			finalStreams[index], err = searchreducestream.NewReduceStream(request, children, chunkBytes)
 		}

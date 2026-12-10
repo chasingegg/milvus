@@ -160,6 +160,18 @@ GetGroupSize(CSearchPlan plan) {
     return search_plan->plan_node_->search_info_.KeptGroupSize();
 }
 
+bool
+ConfigureGroupByIteration(CSearchPlan plan, int64_t segment_count) {
+    auto& info =
+        static_cast<milvus::query::Plan*>(plan)->plan_node_->search_info_;
+    if (!info.has_group_by() || segment_count <= 1 || info.topk_ <= 1) {
+        info.group_by_iterator_batch_size_ = 0;
+        return false;
+    }
+    info.group_by_iterator_batch_size_ = 1 + (info.topk_ - 1) / segment_count;
+    return true;
+}
+
 void
 SetSearchPlanTakeForOutputAllowed(CSearchPlan plan, bool allowed) {
     auto search_plan = static_cast<milvus::query::Plan*>(plan);

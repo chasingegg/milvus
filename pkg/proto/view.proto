@@ -461,6 +461,8 @@ message SearchOnViewRequest {
     repeated SegmentSelection sub_selections = 6;
     SearchExecutionOptions execution_options = 7;
     int64 stream_chunk_bytes = 8;
+    // A positive quota opens a request-scoped grouped candidate cursor.
+    int64 initial_group_quota = 9;
 }
 
 message SearchOnViewResponse {
@@ -472,16 +474,24 @@ message SearchOnViewStreamRequest {
     oneof payload {
         SearchOnViewRequest request = 1;
         SearchOnViewInterrupt interrupt = 2;
+        int64 next_group_quota = 3;
     }
 }
 
 message SearchOnViewInterrupt {
 }
 
+// Marks the end of a replacement snapshot. Scores are larger-is-better.
+message GroupByPageEnd {
+    repeated float next_scores = 1;
+    repeated bool has_more = 2;
+}
+
 message SearchOnViewStreamResponse {
     oneof payload {
         internal.SearchResults chunk = 1;
         internal.SearchResults metadata = 2;
+        GroupByPageEnd group_page_end = 3;
     }
 }
 

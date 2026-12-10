@@ -118,6 +118,9 @@ func NewSearchGRPCReduceStream(ctx context.Context, client viewpb.ViewQueryServi
 		return nil, err
 	}
 
+	if request.GetInitialGroupQuota() > 0 {
+		return &groupPageRPC{client: clientStream, cancel: cancel, quota: request.GetInitialGroupQuota(), maximum: request.GetLegacyReq().GetTopk(), nq: request.GetLegacyReq().GetNq()}, nil
+	}
 	return &grpcReduceStream[*internalpb.SearchResults]{
 		recv: func() (*internalpb.SearchResults, error) {
 			response, err := clientStream.Recv()

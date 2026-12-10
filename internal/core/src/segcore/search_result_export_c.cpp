@@ -39,6 +39,7 @@
 #include "log/Log.h"
 #include "common/QueryResult.h"
 #include "common/Types.h"
+#include "exec/operator/search-groupby/AdaptiveGroupBySearch.h"
 #include "futures/Future.h"
 #include "monitor/Monitor.h"
 #include "monitor/scope_metric.h"
@@ -1800,6 +1801,116 @@ PrepareSearchResultsPhase(CTraceContext c_trace,
                                                  all_search_count,
                                                  phase,
                                                  folly::CancellationToken());
+    }
+    CGO_CATCH_AND_RETURN_CSTATUS
+}
+
+CStatus
+RequestGroupByWindow(CSearchPlan c_plan,
+                     CSearchResult* results,
+                     int64_t segments,
+                     int64_t nq,
+                     bool initial,
+                     int64_t* quotas,
+                     bool* more,
+                     int64_t target,
+                     float* frontiers,
+                     uint8_t* expandable,
+                     void* source) {
+    try {
+        SCOPE_CGO_CALL_METRIC();
+        auto& plan = *static_cast<milvus::query::Plan*>(c_plan);
+        auto token =
+            static_cast<folly::CancellationSource*>(source)->getToken();
+        milvus::OpContext ctx(token);
+        milvus::futures::throwIfCancelled(token);
+        std::vector<SearchResult*> inputs;
+        inputs.reserve(segments);
+        for (int64_t i = 0; i < segments; ++i) {
+            auto* result = static_cast<SearchResult*>(results[i]);
+            AssertSearchResultReadLease(result);
+            AssertInfo(result->total_nq_ == nq, "unaligned group-by stream nq");
+            if (initial && !result->seg_offsets_.empty()) {
+                milvus::segcore::SortEqualScoresByPks(result);
+            }
+            inputs.push_back(result);
+        }
+        auto info = plan.plan_node_->search_info_;
+        if (target > 0) {
+            info.topk_ = std::min(info.topk_, target);
+        }
+        *more =
+            milvus::exec::RequestGroupByPages(inputs, info, nq, quotas, &ctx);
+        if (!*more && target > 0) {
+            for (int64_t q = 0; q < nq; ++q) {
+                expandable[q] = 0;
+                frontiers[q] = std::numeric_limits<float>::lowest();
+                for (const auto* result : inputs) {
+                    const auto& cursor = result->group_by_iterator_;
+                    if (cursor && cursor->CanExpand(q)) {
+                        expandable[q] = 1;
+                        frontiers[q] =
+                            std::max(frontiers[q], cursor->Frontier(q));
+                    }
+                }
+            }
+        }
+        if (!*more && target == 0) {
+            for (auto* result : inputs) {
+                if (result->group_by_iterator_) {
+                    result->group_by_iterator_.reset();
+                    result->vector_iterators_.reset();
+                    result->ClearVectorSearchProvider();
+                }
+            }
+        }
+        return milvus::SuccessCStatus();
+    } catch (folly::FutureCancellation& e) {
+        return milvus::FailureCStatus(milvus::ErrorCode::FollyCancel, e.what());
+    }
+    CGO_CATCH_AND_RETURN_CSTATUS
+}
+
+CStatus
+ReadGroupByPage(CSearchPlan c_plan,
+                CSearchResult c_result,
+                int64_t nq,
+                const int64_t* quotas,
+                void* source) {
+    try {
+        SCOPE_CGO_CALL_METRIC();
+        auto& plan = *static_cast<milvus::query::Plan*>(c_plan);
+        auto* result = static_cast<SearchResult*>(c_result);
+        AssertSearchResultReadLease(result);
+        AssertInfo(result->total_nq_ == nq, "unaligned group-by page request");
+        auto token =
+            static_cast<folly::CancellationSource*>(source)->getToken();
+        milvus::futures::throwIfCancelled(token);
+        // A full-candidate pull also visits already complete or empty segments.
+        bool needed = false;
+        if (const auto& cursor = result->group_by_iterator_) {
+            for (int64_t q = 0; q < nq; ++q) {
+                needed |= quotas[q] > 0 && cursor->CanExpand(q);
+            }
+        }
+        if (!needed) {
+            return milvus::SuccessCStatus();
+        }
+        AssertInfo(result->iterator_op_context_,
+                   "missing group-by cursor context");
+        milvus::OpContext ctx(token);
+        ctx.runtime_load_priority = milvus::kUrgentRuntimeLoadPriority;
+        milvus::exec::ReadGroupByPage(*result, plan, quotas, nq, ctx);
+        if (result->strict_group_phase2_used_ &&
+            plan.plan_node_->plan_options_.feature_recorder) {
+            auto bit = milvus::FeatureBit::StrictGroupSizeEffective;
+            result->scan_feature_bits_ |= uint64_t{1}
+                                          << static_cast<uint32_t>(bit);
+            plan.plan_node_->plan_options_.feature_recorder->Mark(bit);
+        }
+        return milvus::SuccessCStatus();
+    } catch (folly::FutureCancellation& e) {
+        return milvus::FailureCStatus(milvus::ErrorCode::FollyCancel, e.what());
     }
     CGO_CATCH_AND_RETURN_CSTATUS
 }

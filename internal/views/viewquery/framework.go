@@ -7,6 +7,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
+	"github.com/milvus-io/milvus/internal/util/searchutil/groupcursor"
 	"github.com/milvus-io/milvus/internal/util/shallowcopy"
 	"github.com/milvus-io/milvus/internal/views/execution"
 	"github.com/milvus-io/milvus/internal/views/optimizer"
@@ -103,7 +104,15 @@ func (f *coordinator) search(ctx context.Context, req *viewpb.SearchOnViewReques
 		return nil, err
 	}
 	h := begin.Payload
-	defer closeHandle(h, &err)
+	cursor := groupcursor.From(ctx)
+	defer func() {
+		if err == nil && cursor != nil && cursor.Next != nil {
+			cursor.Defer(h.Close)
+		} else {
+			closeHandle(h, &err)
+		}
+	}()
+	var iterateGroups bool
 	ctx = h.Context()
 	defer func() {
 		for _, in := range inputs {
@@ -143,6 +152,14 @@ func (f *coordinator) search(ctx context.Context, req *viewpb.SearchOnViewReques
 			reads.Release()
 			return nil, err
 		}
+		grouped := len(search.GetGroupByFieldIds()) != 0 || search.GetGroupByFieldId() > 0
+		if grouped && FromSearchStream(ctx) && !input.IsAdvanced && reads.Scope == querypb.DataScope_Historical {
+			var quota int64
+			if cursor != nil {
+				quota = cursor.Initial
+			}
+			iterateGroups = prepared.ConfigureGroupIteration(len(reads.Segments), quota)
+		}
 		inputs = append(inputs, sq.SearchSegmentsInput{Reads: reads, Plan: plan, Prepared: prepared})
 		indices = append(indices, i)
 	}
@@ -160,6 +177,31 @@ func (f *coordinator) search(ctx context.Context, req *viewpb.SearchOnViewReques
 	}
 	execute := workerQueryExecute.Begin()
 	defer execute.EndError(&err)
+	if iterateGroups {
+		candidates, err := scans[0].Await()
+		if err != nil {
+			return nil, err
+		}
+		page := func(quota int64) (*internalpb.SearchResults, error) {
+			end, err := await(h.SubmitGroupPage(sq.SQInput[sq.SearchCandidates]{Payload: candidates.Payload}, quota))
+			if err != nil {
+				return nil, err
+			}
+			if err := finishSearches(h, scans, indices, results, false); err != nil {
+				return nil, err
+			}
+			if cursor != nil {
+				cursor.End = end.Payload
+			}
+			return results[0], nil
+		}
+		if cursor != nil {
+			cursor.Context = h.Context()
+			cursor.Next = page
+			return page(cursor.Initial)
+		}
+		return page(0)
+	}
 	if err = finishSearches(h, scans, indices, results, input.IsAdvanced); err != nil {
 		return nil, err
 	}

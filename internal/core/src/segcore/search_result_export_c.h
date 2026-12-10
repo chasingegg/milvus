@@ -143,6 +143,26 @@ SplitSearchResultByNQ(CSearchResult input,
 uint64_t
 GetSearchResultFeatureBits(CSearchResult result);
 
+CStatus
+RequestGroupByWindow(CSearchPlan plan,
+                     CSearchResult* results,
+                     int64_t segments,
+                     int64_t nq,
+                     bool initial,
+                     int64_t* quotas,
+                     bool* more,
+                     int64_t target,
+                     float* frontiers,
+                     uint8_t* expandable,
+                     void* cancellation_source);
+
+CStatus
+ReadGroupByPage(CSearchPlan plan,
+                CSearchResult result,
+                int64_t nq,
+                const int64_t* quotas,
+                void* cancellation_source);
+
 // Read post-search metadata from a SearchResult in a single CGO call.
 // All four outputs are populated unconditionally:
 //   - has_group_by: true when the plan enabled group-by and the

@@ -558,7 +558,18 @@ ExecPlanNodeVisitor::visit(VectorPlanNode& node) {
     }
 
     // Set op context to query context
-    auto op_context = milvus::OpContext(cancel_token_);
+    milvus::OpContext local_context(cancel_token_);
+    auto retained_context =
+        node.search_info_.group_by_iterator_batch_size_ > 0
+            ? std::make_shared<milvus::OpContext>(cancel_token_)
+            : nullptr;
+    auto& op_context = retained_context ? *retained_context : local_context;
+    if (retained_context && trace_ctx_) {
+        retained_context->SetTraceContext(*trace_ctx_);
+        const auto trace = retained_context->MakeTraceContextView();
+        query_context->set_search_info(node.search_info_,
+                                       trace ? &*trace : nullptr);
+    }
     op_context.runtime_load_priority = milvus::kUrgentRuntimeLoadPriority;
     op_context.trace_span = trace_span_;
     query_context->set_op_context(&op_context);
@@ -574,6 +585,7 @@ ExecPlanNodeVisitor::visit(VectorPlanNode& node) {
         node.plan_options_.feature_recorder->Merge(
             search_result_opt_->scan_feature_bits_);
     }
+    search_result_opt_->iterator_op_context_ = std::move(retained_context);
     search_result_opt_->read_snapshot_ = query_context->get_read_snapshot();
     search_result_opt_->search_storage_cost_.scanned_remote_bytes =
         op_context.storage_usage.scanned_cold_bytes.load();

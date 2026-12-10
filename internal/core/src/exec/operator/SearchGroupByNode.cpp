@@ -28,6 +28,7 @@
 #include "common/Types.h"
 #include "common/Utils.h"
 #include "exec/QueryContext.h"
+#include "exec/operator/search-groupby/AdaptiveGroupBySearch.h"
 #include "exec/operator/search-groupby/SearchGroupByOperator.h"
 #include "fmt/core.h"
 #include "monitor/Monitor.h"
@@ -96,27 +97,36 @@ PhySearchGroupByNode::GetOutput() {
         std::vector<CompositeGroupKey> composite_group_by_values;
         const bool use_json_stats =
             query_context_->get_plan_options().expr_use_json_stats;
-        milvus::exec::SearchGroupBy(op_context,
-                                    search_result.vector_iterators_.value(),
-                                    search_info_,
-                                    composite_group_by_values,
-                                    *segment_,
-                                    search_result.seg_offsets_,
-                                    search_result.distances_,
-                                    search_result.topk_per_nq_prefix_sum_,
-                                    search_result.element_level_
-                                        ? &search_result.element_indices_
-                                        : nullptr,
-                                    &search_result,
-                                    query_context_->get_read_snapshot().get(),
-                                    use_json_stats);
+        if (search_info_.group_by_iterator_batch_size_ > 0) {
+            InitializeAdaptiveGroupBy(search_result,
+                                      search_info_,
+                                      *segment_,
+                                      op_context,
+                                      query_context_->get_read_snapshot().get(),
+                                      use_json_stats);
+        } else {
+            milvus::exec::SearchGroupBy(
+                op_context,
+                search_result.vector_iterators_.value(),
+                search_info_,
+                composite_group_by_values,
+                *segment_,
+                search_result.seg_offsets_,
+                search_result.distances_,
+                search_result.topk_per_nq_prefix_sum_,
+                search_result.element_level_ ? &search_result.element_indices_
+                                             : nullptr,
+                &search_result,
+                query_context_->get_read_snapshot().get(),
+                use_json_stats);
+            search_result.composite_group_by_values_ =
+                std::move(composite_group_by_values);
+        }
         if (search_result.strict_group_phase2_used_) {
             MarkFeature(
                 query_context_->get_plan_options().feature_recorder.get(),
                 FeatureBit::StrictGroupSizeEffective);
         }
-        search_result.composite_group_by_values_ =
-            std::move(composite_group_by_values);
         search_result.group_size_ = search_info_.KeptGroupSize();
         AssertInfo(search_result.seg_offsets_.size() ==
                        search_result.composite_group_by_values_.value().size(),
