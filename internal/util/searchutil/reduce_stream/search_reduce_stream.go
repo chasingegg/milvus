@@ -116,26 +116,39 @@ func (b *orderedChildBuffer) accept(chunk *internalpb.SearchResults, nq, topK in
 		return nil, err
 	}
 
+	hitCount, err := searchChunkRowCount(data)
+	if err != nil {
+		return nil, err
+	}
+	b.bufferRows(chunk, data, hitCount)
+	return data, nil
+}
+
+func searchChunkRowCount(data *schemapb.SearchResultData) (int, error) {
 	hitCount := typeutil.GetSizeOfIDs(data.GetIds())
 	if len(data.GetScores()) != hitCount {
-		return nil, merr.WrapErrServiceInternalMsg("Search Chunk score count %d does not match hit count %d", len(data.GetScores()), hitCount)
+		return 0, merr.WrapErrServiceInternalMsg("Search Chunk score count %d does not match hit count %d", len(data.GetScores()), hitCount)
 	}
 
 	totalTopK := int64(0)
 	for _, count := range data.GetTopks() {
 		if count < 0 {
-			return nil, merr.WrapErrServiceInternalMsg("Search Chunk contains a negative per-query hit count %d", count)
+			return 0, merr.WrapErrServiceInternalMsg("Search Chunk contains a negative per-query hit count %d", count)
 		}
 		totalTopK += count
 	}
 	if totalTopK != int64(hitCount) {
-		return nil, merr.WrapErrServiceInternalMsg("Search Chunk Topks total %d does not match hit count %d", totalTopK, hitCount)
+		return 0, merr.WrapErrServiceInternalMsg("Search Chunk Topks total %d does not match hit count %d", totalTopK, hitCount)
 	}
 
+	return hitCount, nil
+}
+
+func (b *orderedChildBuffer) bufferRows(chunk *internalpb.SearchResults, data *schemapb.SearchResultData, hitCount int) {
 	b.units = make([]searchReduceUnit, 0, hitCount)
 	b.cursor = 0
 	if hitCount == 0 {
-		return data, nil
+		return
 	}
 	groupFields := data.GetGroupByFieldValues()
 	if len(groupFields) == 0 && data.GetGroupByFieldValue() != nil {
@@ -154,7 +167,6 @@ func (b *orderedChildBuffer) accept(chunk *internalpb.SearchResults, nq, topK in
 			rowIndex++
 		}
 	}
-	return data, nil
 }
 
 func decodeChunk(chunk *internalpb.SearchResults, nq, topK int64) (*schemapb.SearchResultData, error) {
@@ -192,6 +204,15 @@ func decodeChunk(chunk *internalpb.SearchResults, nq, topK int64) (*schemapb.Sea
 // SplitSearchResult splits one complete Search result into query-major Chunks.
 // A nonempty result that needs only one Chunk is returned unchanged, not copied.
 func SplitSearchResult(result *internalpb.SearchResults, chunkBytes int) ([]*internalpb.SearchResults, error) {
+	return splitSearchResult(result, chunkBytes, false)
+}
+
+// SplitGroupPage exposes decoded scores and per-query counts to the page scheduler.
+func SplitGroupPage(result *internalpb.SearchResults, chunkBytes int) ([]*internalpb.SearchResults, error) {
+	return splitSearchResult(result, chunkBytes, true)
+}
+
+func splitSearchResult(result *internalpb.SearchResults, chunkBytes int, groupPage bool) ([]*internalpb.SearchResults, error) {
 	if result == nil {
 		return nil, merr.WrapErrServiceInternalMsg("SplitSearchResult requires a Search result")
 	}
@@ -254,6 +275,13 @@ func SplitSearchResult(result *internalpb.SearchResults, chunkBytes int) ([]*int
 		if start == 0 && end == len(buffer.units)-1 {
 			// All Units fit one Chunk under the existing sizing rules. Preserve the
 			// original payload (including SlicedBlob) instead of rebuilding every hit.
+			if groupPage && result.ResultData == nil {
+				// This result is owned by the RPC. Reuse the decode already done by accept.
+				result.ResultData = data
+				result.SlicedBlob = nil
+				result.SlicedNumCount = 0
+				result.SlicedOffset = 0
+			}
 			return []*internalpb.SearchResults{result}, nil
 		}
 		if accumulatedBytes < chunkBytes {
@@ -325,6 +353,7 @@ type OrderedReduceStream struct {
 	childBuffers []orderedChildBuffer                            // Holds each child's current Chunk and Unit cursor.
 
 	nq                 int64                     // Number of query vectors in the request.
+	limit              int64                     // Local snapshot group/window quota. The wire TopK stays fixed across pages.
 	topK               int64                     // Requested candidate window, or group count for Search Group By.
 	chunkBytes         int                       // Reducible-payload byte threshold for output Chunks.
 	metricType         string                    // Search metric carried by child and output Chunks.
@@ -375,6 +404,7 @@ func NewReduceStream(request *internalpb.SearchRequest, childStreams []ReduceStr
 		childBuffers:    make([]orderedChildBuffer, len(childStreams)),
 		nq:              request.GetNq(),
 		topK:            request.GetTopk(),
+		limit:           request.GetTopk(),
 		chunkBytes:      chunkBytes,
 		metricType:      request.GetMetricType(),
 		emittedPerQuery: make([]int64, request.GetNq()),
@@ -612,7 +642,7 @@ func (s *OrderedReduceStream) acceptMetadata(chunk *internalpb.SearchResults, da
 }
 
 func (s *OrderedReduceStream) produceNextUnit(readyBuffers []*orderedChildBuffer, outputBytes int) (*searchReduceUnit, bool, error) {
-	hitLimit := (s.topK - s.groupOffset) * s.groupSize
+	hitLimit := (s.limit - s.groupOffset) * s.groupSize
 	for s.currentQuery < s.nq {
 		if !s.preserveCandidates && s.currentQuery < s.nq-1 && s.emittedPerQuery[s.currentQuery] >= hitLimit {
 			for _, buffer := range readyBuffers {
@@ -695,7 +725,7 @@ func (s *OrderedReduceStream) produceNextUnit(readyBuffers []*orderedChildBuffer
 				}
 			}
 			if group == nil {
-				if s.groupCount >= s.topK {
+				if s.groupCount >= s.limit {
 					s.pop(readyBuffers[winner])
 					return nil, false, nil
 				}

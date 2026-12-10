@@ -89,21 +89,30 @@ type shardReduceStream[T any] struct {
 }
 
 func (s *shardReduceStream[T]) Recv() (T, error) {
+	var chunk T
+	err := s.withReceive(func(stream reduce.ReduceStream[T]) (err error) {
+		chunk, err = stream.Recv()
+		return err
+	})
+	return chunk, err
+}
+
+func (s *shardReduceStream[T]) withReceive(receive func(reduce.ReduceStream[T]) error) error {
 	s.recvMu.Lock()
 	defer s.recvMu.Unlock()
-	var zero T
+
 	if s.closed {
-		return zero, io.ErrClosedPipe
+		return io.ErrClosedPipe
 	}
 	for s.terminal == nil {
 		if err := s.ctx.Err(); err != nil {
 			s.terminal = err
 			break
 		}
-		chunk, err := s.stream.Recv()
+		err := receive(s.stream)
 		if err == nil {
 			s.emitted = true
-			return chunk, nil
+			return nil
 		}
 		if errors.Is(err, io.EOF) || s.emitted || s.restart == nil || (!retryableQueryError(err) && !isOverloadErr(err)) {
 			s.terminal = err
@@ -126,7 +135,7 @@ func (s *shardReduceStream[T]) Recv() (T, error) {
 		s.workerCancel = workerCancel
 		*s.plan = *plan
 	}
-	return zero, s.terminal
+	return s.terminal
 }
 
 func (s *shardReduceStream[T]) Close() error {
@@ -162,6 +171,41 @@ func newShardViewQueryClient(
 		queryServiceClient: queryServiceClient,
 		selection:          newReplicaPolicy(),
 	}
+}
+
+type workerGroupPages struct {
+	*workerReduceStream[*internalpb.SearchResults]
+	lastMetadata *internalpb.SearchResults
+}
+
+func (s *workerGroupPages) Page(target int64) (*reduce.GroupPage, error) {
+	page, err := reduce.ReadGroupPage(s.ReduceStream, target)
+	if err != nil {
+		return nil, &workNodeFailure{node: s.node, shardID: s.shardID, err: err}
+	}
+	if s.onFirstChunk != nil && len(page.Chunks) > 0 && page.Chunks[0] != s.lastMetadata {
+		// A replacement snapshot needs the same filter-stage metadata.
+		s.lastMetadata = page.Chunks[0]
+		s.onFirstChunk(page.Chunks[0])
+	}
+	return page, nil
+}
+
+type shardGroupPages struct {
+	*shardReduceStream[*internalpb.SearchResults]
+}
+
+func (s *shardGroupPages) Page(target int64) (*reduce.GroupPage, error) {
+	var page *reduce.GroupPage
+	err := s.withReceive(func(stream searchreducestream.ReduceStream) (err error) {
+		page, err = reduce.ReadGroupPage(stream, target)
+		return err
+	})
+	return page, err
+}
+
+func groupedCursorRequest(req *internalpb.SearchRequest) bool {
+	return req != nil && !req.GetIsAdvanced() && req.GetTopk() > 1 && (req.GetGroupByFieldId() > 0 || len(req.GetGroupByFieldIds()) > 0)
 }
 
 // ShardSearchRequest contains the parameters for a shard-level search execution.
@@ -350,8 +394,17 @@ func (s *shardViewQueryClient) SearchStreams(
 					}
 					workerRequest := proto.Clone(plannedRequest).(*internalpb.SearchRequest)
 					workerRequest.MvccTimestamp = legacyMVCCForNode(plan.GetMvcc(), node)
+					var initialQuota int64
+					if groupedCursorRequest(req.Req) && node.NodeType() == qviews.NodeTypeQueryNode {
+						fanout := int64(max(1, len(plan.GetWorkNodes()))) * int64(max(1, req.TotalChannelNum))
+						if fanout > 1 {
+							initialQuota = 1 + (workerRequest.GetTopk()-1)/fanout
+						}
+					}
 					stream, err := s.queryServiceClient.SearchOnViewStream(workerContexts[index], node, &viewpb.SearchOnViewRequest{
-						LegacyReq: workerRequest, SegmentSelection: segmentSelection, ShardId: shardID.IntoProto(),
+						InitialGroupQuota:  initialQuota,
+						AcceptGroupUpdates: initialQuota > 0,
+						LegacyReq:          workerRequest, SegmentSelection: segmentSelection, ShardId: shardID.IntoProto(),
 						Version: plan.Version, Mvcc: plan.GetMvcc(), StreamChunkBytes: int64(chunkBytes), ExecutionOptions: stage.options,
 					})
 					if err != nil {
@@ -370,7 +423,11 @@ func (s *shardViewQueryClient) SearchStreams(
 							stage.mergeFeatures(node, &viewpb.SearchOnViewResponse{LegacyResults: chunk})
 						}
 					}
-					children[index] = append(children[index], child)
+					if groupedCursorRequest(req.Req) {
+						children[index] = append(children[index], &workerGroupPages{workerReduceStream: child})
+					} else {
+						children[index] = append(children[index], child)
+					}
 					mu.Unlock()
 				}
 				return nil
@@ -388,7 +445,11 @@ func (s *shardViewQueryClient) SearchStreams(
 		for index, request := range requests {
 			var reducedStream searchreducestream.ReduceStream
 			if err == nil {
-				reducedStream, err = searchreducestream.NewShardReduceStream(request, children[index], chunkBytes)
+				if groupedCursorRequest(req.Req) {
+					reducedStream = searchreducestream.NewGroupPageReducer(request, children[index], chunkBytes, true)
+				} else {
+					reducedStream, err = searchreducestream.NewShardReduceStream(request, children[index], chunkBytes)
+				}
 			}
 			if err != nil {
 				cancelWorkers()
@@ -435,7 +496,7 @@ func (s *shardViewQueryClient) SearchStreams(
 		cancel()
 		return nil, nil, err
 	}
-	streams[0] = &shardReduceStream[*internalpb.SearchResults]{
+	shardStream := &shardReduceStream[*internalpb.SearchResults]{
 		stream: streams[0], ctx: ctx, cancel: cancel, workerCancel: workerCancels[0], plan: plan,
 		restart: func(err error) (reduce.ReduceStream[*internalpb.SearchResults], context.CancelFunc, *ShardPlan, error) {
 			if err := retry.prepareStreamRetry(err); err != nil {
@@ -447,6 +508,10 @@ func (s *shardViewQueryClient) SearchStreams(
 			}
 			return next[0], cancels[0], nextPlan, nil
 		},
+	}
+	streams[0] = shardStream
+	if groupedCursorRequest(req.Req) {
+		streams[0] = &shardGroupPages{shardStream}
 	}
 	return streams, plan, nil
 }

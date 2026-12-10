@@ -393,6 +393,11 @@ SearchOnSealedColumn(const FieldMeta& field,
                                             num_chunk,
                                             final_qr.chunk_iterators(),
                                             larger_is_closer);
+        if (search_info.group_by_iterator_batch_size_ > 0) {
+            result.resource_pins_.emplace_back(
+                std::make_shared<decltype(vector_chunks)>(
+                    std::move(vector_chunks)));
+        }
     } else {
         // See FinalizeVectorSearchOffsets for the rationale: element-level
         // and row-level remapping are mutually exclusive.

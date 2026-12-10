@@ -1465,7 +1465,7 @@ To use this setting, set quotaAndLimits.dql.enabled to true at the same time.`,
 	p.TopKLimit = ParamItem{
 		Key:          "quotaAndLimits.limits.topK",
 		Version:      "2.2.1",
-		DefaultValue: "16384",
+		DefaultValue: "100000",
 		FallbackKeys: []string{
 			"common.topKLimit",
 		},

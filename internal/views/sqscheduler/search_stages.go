@@ -9,6 +9,7 @@ import (
 	"github.com/milvus-io/milvus/internal/views/execution"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
 
 type SearchSegmentsInput struct {
@@ -106,7 +107,10 @@ func (h *SQHandle) searchRequest(in SearchSegmentsInput) *stageRequest {
 	r := newStageRequest(h.ctx, "search", len(reads.Segments))
 	r.gpu = !req.GetFilterOnly() && reads.Collection.IsGpuIndex()
 	r.search = &scheduledSearch{reads: reads, req: req}
-	r.search.prepare()
+	// Native group iterators belong to this RPC and cannot be split by NQ.
+	if !in.Prepared.IteratesGroups() {
+		r.search.prepare()
+	}
 	b := &searchState{prepared: in.Prepared, reads: reads.Retain(), deferRefine: r.search.deferRefine, parts: make([]*execution.ViewSearchPart, len(reads.Segments))}
 	b.refs.Store(2) // scan stage and handle
 	for i := range b.parts {
@@ -181,6 +185,15 @@ func (h *SQHandle) SubmitLocalRefine(in SQInput[RefineSelection]) (*Future[Searc
 	b := c.state
 	f, err := searchPhase(h, b, "local_refine", len(b.parts), func(ctx context.Context, i int) error { return b.parts[i].Refine(ctx) }, emptyValue)
 	return project(f, err, func(struct{}) SearchCandidates { return c })
+}
+
+func (h *SQHandle) SubmitGroupPage(in SQInput[SearchCandidates], quota int64) (*Future[*viewpb.GroupByPageEnd], error) {
+	b := in.Payload.state
+	var end *viewpb.GroupByPageEnd
+	return searchPhase(h, b, "group_page", 1, func(ctx context.Context, _ int) (err error) {
+		end, err = execution.PrepareGroupPage(ctx, b.parts, quota)
+		return err
+	}, func() *viewpb.GroupByPageEnd { return end })
 }
 
 func (h *SQHandle) SubmitSearchReduce(in SQInput[SearchCandidates]) (*Future[SearchHits], error) {

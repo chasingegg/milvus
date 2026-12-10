@@ -1553,6 +1553,7 @@ quotaAndLimits:
   factorChangeThreshold: 0.05
   forceDenyAllDDL: false # true to force deny all DDL requests, false to allow.
   limits:
+    # topK: 100000 # Maximum offset + topK for ordinary vector search, including group-by.
     allocRetryTimes: 15 # retry times when delete alloc forward data from rate limit failed
     allocWaitInterval: 1000 # retry wait duration when delete alloc forward data rate failed, in millisecond
     complexDeleteLimitEnable: false # whether complex delete check forward data by limiter

@@ -17,13 +17,16 @@
 package reducestream
 
 import (
+	"context"
 	"io"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -91,4 +94,173 @@ func TestSearchGroupByStreamEmptyChildren(t *testing.T) {
 	_, err = stream.Recv()
 	require.ErrorIs(t, err, io.EOF)
 	require.NoError(t, stream.Close())
+}
+
+type testGroupPages struct {
+	fakeReduceStream
+	quotas []int64
+	pages  []*reduce.GroupPage
+}
+
+func (s *testGroupPages) Page(k int64) (*reduce.GroupPage, error) {
+	s.quotas = append(s.quotas, k)
+	if len(s.pages) == 0 {
+		return nil, context.DeadlineExceeded
+	}
+	p := s.pages[0]
+	s.pages = s.pages[1:]
+	return p, nil
+}
+func groupPageForTest(t *testing.T, keys []int64, hits []testHit, frontier float32, more bool) *reduce.GroupPage {
+	t.Helper()
+	b, err := typeutil.NewFieldDataBuilder(schemapb.DataType_Int64, false, len(keys))
+	require.NoError(t, err)
+	for _, k := range keys {
+		b.Add(k)
+	}
+	field := b.Build()
+	field.FieldId = 200
+	chunk := newSearchChunk(1, 4, hits)
+	chunk.ResultData.GroupByFieldValues = []*schemapb.FieldData{field}
+	return &reduce.GroupPage{Chunks: []*internalpb.SearchResults{chunk}, End: &viewpb.GroupByPageEnd{HasMore: []bool{more}, NextScores: []float32{frontier}}}
+}
+func TestGroupPageReducerReplacesHotWorker(t *testing.T) {
+	hot := &testGroupPages{pages: []*reduce.GroupPage{
+		groupPageForTest(t, []int64{1, 2}, []testHit{{1, 10}, {2, 9}}, 8, true),
+		groupPageForTest(t, []int64{1, 2, 3, 4}, []testHit{{10, 11}, {2, 9}, {3, 8}, {4, 7}}, 0, false),
+	}}
+	cold := &testGroupPages{pages: []*reduce.GroupPage{
+		groupPageForTest(t, []int64{1, 2}, []testHit{{101, 1}, {102, 0}}, -1, true),
+	}}
+	req := &internalpb.SearchRequest{Topk: 4, Nq: 1, GroupSize: 1, GroupByFieldIds: []int64{200}}
+	root := NewGroupPageReducer(req, []ReduceStream{hot, cold}, 1<<20, false)
+	chunk, err := root.Recv()
+	require.NoError(t, err)
+	require.Equal(t, []int64{10, 2, 3, 4}, chunk.ResultData.GetIds().GetIntId().GetData())
+	require.Equal(t, []int64{2, 4}, hot.quotas)
+	require.Equal(t, []int64{2}, cold.quotas)
+	_, err = root.Recv()
+	require.ErrorIs(t, err, io.EOF)
+	require.NoError(t, root.Close())
+	for _, c := range []*testGroupPages{hot, cold} {
+		_, closes := c.calls()
+		require.Equal(t, 1, closes)
+	}
+}
+func TestGroupPageReducerStopsOnQuantityOrExhaustion(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		keys     []int64
+		expected []int64
+		tail     bool
+	}{
+		{"full", []int64{3, 4}, []int64{1, 2, 3, 4}, true},
+		{"exhausted", []int64{1, 2}, []int64{1, 2}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := &testGroupPages{pages: []*reduce.GroupPage{groupPageForTest(t, []int64{1, 2}, []testHit{{1, 10}, {2, 9}}, 20, tc.tail)}}
+			b := &fakeReduceStream{recv: []fakeStreamRecv{{chunk: groupPageForTest(t, tc.keys, []testHit{{3, 2}, {4, 1}}, 0, false).Chunks[0]}}}
+			root := NewGroupPageReducer(&internalpb.SearchRequest{Topk: 4, Nq: 1, GroupByFieldIds: []int64{200}}, []ReduceStream{a, b}, 1<<20, false)
+			chunk, err := root.Recv()
+			require.NoError(t, err)
+			require.Equal(t, tc.expected, chunk.ResultData.GetIds().GetIntId().GetData())
+			require.Equal(t, []int64{2}, a.quotas)
+			require.NoError(t, root.Close())
+		})
+	}
+}
+func TestGroupPageReducerContinuationFailure(t *testing.T) {
+	p := groupPageForTest(t, []int64{1}, []testHit{{1, 3}}, 3, true)
+	a := &testGroupPages{pages: []*reduce.GroupPage{p}}
+	b := &fakeReduceStream{}
+	root := NewGroupPageReducer(&internalpb.SearchRequest{Topk: 4, Nq: 1, GroupByFieldIds: []int64{200}}, []ReduceStream{a, b}, 1<<20, false)
+	chunk, err := root.Recv()
+	require.Nil(t, chunk)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.NoError(t, root.Close())
+	_, closed := b.calls()
+	require.Equal(t, 1, closed)
+}
+
+func TestGroupUpdateEncodesRowChanges(t *testing.T) {
+	var encoder GroupUpdateEncoder
+	var ids []int64
+	for i := int64(0); i < 128; i++ {
+		ids = append(ids, i)
+	}
+	result := func(ids []int64, rev int) *internalpb.SearchResults {
+		hits := make([]testHit, len(ids))
+		keys := make([]int64, len(ids))
+		for i, id := range ids {
+			hits[i] = testHit{id: id, score: float32(200 - id)}
+			keys[i] = id
+		}
+		// Change the key and the projected field of different existing hits.
+		if rev == 2 {
+			keys[38] = -10
+		}
+		r := groupPageForTest(t, keys, hits, 0, false).Chunks[0]
+		if rev == 2 {
+			r.ResultData.FieldsData[0].GetScalars().GetLongData().Data[10] = -11
+		}
+		r.TopK = 256
+		r.ResultData.TopK = 256
+		return r
+	}
+	var literals map[int64]bool
+	run := func(r *internalpb.SearchResults, fail bool) (int, int, error) {
+		literals = make(map[int64]bool)
+		sent, kept := 0, 0
+		err := encoder.Send(t.Context(), r, r.TopK, &viewpb.GroupByPageEnd{HasMore: []bool{false}, NextScores: []float32{0}}, 128, func(frame *viewpb.GroupByUpdate) error {
+			for _, b := range frame.Blocks {
+				rows := b.GetRows().GetResultData()
+				for _, id := range rows.GetIds().GetIntId().GetData() {
+					literals[id] = true
+				}
+				sent += len(rows.GetScores())
+				kept += int(b.GetRetained().GetCount())
+			}
+			if fail {
+				return context.Canceled
+			}
+			return nil
+		})
+		return sent, kept, err
+	}
+	a, b, err := run(result(ids, 1), false)
+	require.NoError(t, err)
+	require.Equal(t, 128, a)
+	require.Zero(t, b)
+	// Drop two rows, reorder a retained range, insert a new ID and replace a value.
+	next := append(append(append([]int64{}, ids[64:]...), ids[1:63]...), 222)
+	_, _, err = run(result(next, 2), true)
+	require.ErrorIs(t, err, context.Canceled)
+	a, b, err = run(result(next, 2), false)
+	require.NoError(t, err)
+	require.Equal(t, len(next), a+b)
+	require.Positive(t, a)
+	require.Greater(t, b, 64)
+	require.Contains(t, literals, next[38])
+	require.Contains(t, literals, next[10])
+	require.Contains(t, literals, int64(222))
+}
+
+func TestGroupUpdateRetainsOnlyUnchangedQueryPrefixes(t *testing.T) {
+	first := newSearchChunk(2, 10, []testHit{{1, 9}, {2, 8}}, []testHit{{1, 4}, {2, 3}})
+	next := newSearchChunk(2, 10, []testHit{{1, 9}, {2, 8}, {3, 7}}, []testHit{{1, 6}})
+	encoder := GroupUpdateEncoder{}
+	end := &viewpb.GroupByPageEnd{HasMore: []bool{true, true}, NextScores: []float32{0, 0}}
+	require.NoError(t, encoder.Send(t.Context(), first, 2, end, 8192, func(*viewpb.GroupByUpdate) error { return nil }))
+
+	var retained uint32
+	var scores []float32
+	require.NoError(t, encoder.Send(t.Context(), next, 3, end, 8192, func(frame *viewpb.GroupByUpdate) error {
+		for _, b := range frame.Blocks {
+			retained += b.GetRetained().GetCount()
+			scores = append(scores, b.GetRows().GetResultData().GetScores()...)
+		}
+		return nil
+	}))
+	require.EqualValues(t, 2, retained)
+	require.Equal(t, []float32{7, 6}, scores)
 }

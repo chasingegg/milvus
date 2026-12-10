@@ -191,7 +191,8 @@ PhyVectorSearchNode::GetOutput() {
 
     // Single search + metrics path
     milvus::SearchResult search_result;
-    if (query::CanUseStrictGroupSearch(search_info_, num_queries) &&
+    if ((query::CanUseStrictGroupSearch(search_info_, num_queries) ||
+         search_info_.group_by_iterator_batch_size_ > 0) &&
         !search_view.empty()) {
         search_result.vector_search_filter_owner_ = GetColumnVector(input_);
     }

@@ -3,6 +3,7 @@ package viewquery
 import (
 	"context"
 	"io"
+	"slices"
 	"sync/atomic"
 
 	"github.com/cockroachdb/errors"
@@ -10,6 +11,8 @@ import (
 	"google.golang.org/grpc/status"
 
 	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
+	"github.com/milvus-io/milvus/internal/util/reduce"
+	"github.com/milvus-io/milvus/internal/util/searchutil/groupcursor"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -79,6 +82,14 @@ func (s *Framework) searchOnView(ctx context.Context, req *viewpb.SearchOnViewRe
 	return &viewpb.SearchOnViewResponse{LegacyResults: result}, nil
 }
 
+type searchStreamContextKey struct{}
+
+// FromSearchStream reports whether the selected-segment task belongs to a streaming RPC.
+func FromSearchStream(ctx context.Context) bool {
+	enabled, _ := ctx.Value(searchStreamContextKey{}).(bool)
+	return enabled
+}
+
 func (s *Framework) SearchOnViewStream(stream viewpb.ViewQueryService_SearchOnViewStreamServer) error {
 	if err := s.enterRPC(); err != nil {
 		return err
@@ -105,23 +116,108 @@ func (s *Framework) SearchOnViewStream(stream viewpb.ViewQueryService_SearchOnVi
 		return status.Error(codes.InvalidArgument, "SearchOnViewStream supports Plain ANN Search and Search Group By only")
 	}
 
-	response, err := s.searchOnView(stream.Context(), request)
+	ctx := context.WithValue(stream.Context(), searchStreamContextKey{}, true)
+	var cursor *groupcursor.Cursor
+	quota := request.GetInitialGroupQuota()
+	if quota < 0 {
+		return merr.WrapErrServiceInternalMsg("negative group page quota")
+	}
+	if quota > 0 {
+		if quota > legacyRequest.GetTopk() {
+			return merr.WrapErrServiceInternalMsg("group page quota exceeds search topK")
+		}
+		ctx, cursor = groupcursor.Open(ctx, quota)
+		defer cursor.Close()
+	}
+	response, err := s.searchOnView(ctx, request)
 	if err != nil {
 		return err
 	}
 	chunkBytes := int(request.GetStreamChunkBytes())
-	chunks, err := searchreducestream.SplitSearchResult(response.GetLegacyResults(), chunkBytes)
-	if err != nil {
-		return status.Errorf(codes.Internal, "split SearchOnView result: %v", err)
-	}
-	for _, chunk := range chunks {
-		if err := stream.Send(&viewpb.SearchOnViewStreamResponse{
-			Payload: &viewpb.SearchOnViewStreamResponse_Chunk{Chunk: chunk},
-		}); err != nil {
+	result := response.GetLegacyResults()
+	var encoder searchreducestream.GroupUpdateEncoder
+	for {
+		if cursor != nil && cursor.Next != nil && request.GetAcceptGroupUpdates() {
+			firstFrame := true
+			if err := encoder.Send(cursor.Context, result, quota, cursor.End, chunkBytes, func(frame *viewpb.GroupByUpdate) error {
+				if !firstFrame {
+					command, err := recvGroupCommand(cursor.Context, stream)
+					if err != nil {
+						return err
+					}
+					if !command.GetNextGroupFrame() {
+						return merr.WrapErrServiceInternalMsg("expected a group frame credit")
+					}
+				}
+				firstFrame = false
+				return stream.Send(&viewpb.SearchOnViewStreamResponse{Payload: &viewpb.SearchOnViewStreamResponse_GroupUpdate{GroupUpdate: frame}})
+			}); err != nil {
+				if errors.Is(err, io.EOF) {
+					return nil
+				}
+				return err
+			}
+		} else {
+			split := searchreducestream.SplitSearchResult
+			if cursor != nil && cursor.Next != nil {
+				split = searchreducestream.SplitGroupPage
+			}
+			chunks, err := split(result, chunkBytes)
+			if err != nil {
+				return status.Errorf(codes.Internal, "split SearchOnView result: %v", err)
+			}
+			for _, chunk := range chunks {
+				if err := stream.Send(&viewpb.SearchOnViewStreamResponse{
+					Payload: &viewpb.SearchOnViewStreamResponse_Chunk{Chunk: chunk},
+				}); err != nil {
+					return err
+				}
+			}
+			if cursor == nil || cursor.Next == nil {
+				return nil
+			}
+			if quota < legacyRequest.GetTopk() {
+				reduce.MarkGroupPageBoundary(cursor.End, chunks, quota)
+			}
+			if err := stream.Send(&viewpb.SearchOnViewStreamResponse{Payload: &viewpb.SearchOnViewStreamResponse_GroupPageEnd{GroupPageEnd: cursor.End}}); err != nil {
+				return err
+			}
+		}
+		if !slices.Contains(cursor.End.HasMore, true) {
+			return nil
+		}
+		command, err := recvGroupCommand(cursor.Context, stream)
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		next := command.GetNextGroupQuota()
+		if next <= quota || next > legacyRequest.GetTopk() {
+			return merr.WrapErrServiceInternalMsg("group cursor quota must increase up to search topK")
+		}
+		quota = next
+		result, err = cursor.Next(next)
+		if err != nil {
 			return err
 		}
 	}
-	return nil
+}
+
+// Recv waits for the Proxy, while the SQ handle can also end on worker shutdown.
+// Returning from the handler cancels a pending gRPC receive.
+func recvGroupCommand(ctx context.Context, stream viewpb.ViewQueryService_SearchOnViewStreamServer) (*viewpb.SearchOnViewStreamRequest, error) {
+	var command *viewpb.SearchOnViewStreamRequest
+	var err error
+	done := make(chan struct{})
+	go func() { command, err = stream.Recv(); close(done) }()
+	select {
+	case <-ctx.Done():
+		return nil, context.Cause(ctx)
+	case <-done:
+		return command, err
+	}
 }
 
 func (s *Framework) QueryOnView(ctx context.Context, req *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {

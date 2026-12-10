@@ -5,6 +5,7 @@ package viewquery
 import (
 	"context"
 
+	"github.com/milvus-io/milvus/internal/util/searchutil/groupcursor"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -81,7 +82,11 @@ func (s *legacyExecution) executeSearch(ctx context.Context, req *viewpb.SearchO
 	if err != nil {
 		return nil, err
 	}
-	defer tasks.Release()
+	if cursor := groupcursor.From(ctx); cursor != nil {
+		cursor.Defer(tasks.Release)
+	} else {
+		defer tasks.Release()
+	}
 	if len(tasks.Tasks()) == 0 {
 		return emptySearchResults(searchReq), nil
 	}
