@@ -4,9 +4,11 @@ import (
 	"context"
 
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
+	"github.com/milvus-io/milvus/internal/util/searchutil/groupcursor"
 	"github.com/milvus-io/milvus/internal/views/execution"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -19,13 +21,15 @@ type SearchSegmentsInput struct {
 
 // One subquery owns its operators, pinned inputs and final result position.
 type searchState struct {
-	ctx      context.Context
-	reads    *PinnedSegments
-	prepared *execution.PreparedViewSearch
-	parts    []*execution.ViewSearchPart
-	hits     *execution.ViewSearchHits
-	result   **internalpb.SearchResults
-	advanced bool
+	ctx        context.Context
+	reads      *PinnedSegments
+	prepared   *execution.PreparedViewSearch
+	parts      []*execution.ViewSearchPart
+	hits       *execution.ViewSearchHits
+	result     **internalpb.SearchResults
+	advanced   bool
+	groupQuota int64
+	groupEnd   *viewpb.GroupByPageEnd
 }
 
 func (b *searchState) release() {
@@ -52,6 +56,8 @@ func (h *SQHandle) SubmitSearches(inputs []SearchSegmentsInput, advanced bool) (
 	}
 	results := make([]*internalpb.SearchResults, len(inputs))
 	requests := make([]*stageRequest, len(inputs))
+	var grouped *searchState
+	cursor := groupcursor.From(h.ctx)
 	for i, in := range inputs {
 		b := &searchState{
 			ctx: h.ctx, reads: in.Reads.Retain(), prepared: in.Prepared,
@@ -61,9 +67,27 @@ func (h *SQHandle) SubmitSearches(inputs []SearchSegmentsInput, advanced bool) (
 		for j := range b.parts {
 			b.parts[j] = &execution.ViewSearchPart{}
 		}
+		if cursor != nil && !advanced && len(inputs) == 1 && b.prepared.IteratesGroups() {
+			b.groupQuota = cursor.Initial
+			grouped = b
+		}
 		requests[i] = b.scan(in.Plan)
 	}
-	future, err := submitExecution(h, requests, func() []*internalpb.SearchResults { return results })
+	future, err := submitExecution(h, requests, func() []*internalpb.SearchResults {
+		// Publish the cursor from Await only after the scan and first page succeeded.
+		if grouped != nil {
+			cursor.Context = h.ctx
+			cursor.End = grouped.groupEnd
+			cursor.Next = func(quota int64) (*internalpb.SearchResults, error) {
+				if err := h.resumeGroupPage(grouped.groupPage(quota)); err != nil {
+					return nil, err
+				}
+				cursor.End = grouped.groupEnd
+				return *grouped.result, nil
+			}
+		}
+		return results
+	})
 	if err != nil {
 		for _, in := range inputs {
 			in.Reads.Release()
@@ -76,7 +100,10 @@ func (b *searchState) scan(plan *querypb.SearchRequest) *stageRequest {
 	r := newStageRequest(b.ctx, "search", len(b.parts))
 	r.gpu = !plan.GetFilterOnly() && b.reads.Collection.IsGpuIndex()
 	r.search = &scheduledSearch{reads: b.reads, req: plan, state: b}
-	r.search.prepare()
+	// Iterators retain per-request native results and cannot join NQ batches.
+	if !b.prepared.IteratesGroups() {
+		r.search.prepare()
+	}
 	r.release = b.release
 	r.visit = func(ctx context.Context, i int) error {
 		return b.parts[i].Scan(ctx, b.prepared, []segments.Segment{b.reads.Segments[i].Segment}, r.search.deferRefine)
@@ -85,6 +112,8 @@ func (b *searchState) scan(plan *querypb.SearchRequest) *stageRequest {
 		switch {
 		case plan.GetFilterOnly():
 			return nil, b.storeResult(execution.ViewFilterResult(b.parts))
+		case b.prepared.IteratesGroups():
+			return b.groupPage(b.groupQuota), nil
 		case r.search.deferRefine:
 			return b.phase("refine_selection", 1, func(ctx context.Context, _ int) error { return execution.SelectViewRefineCandidates(ctx, b.parts) }, b.refine), nil
 		default:
@@ -116,6 +145,38 @@ func (b *searchState) refine() *stageRequest {
 	r := b.phase("local_refine", len(b.parts), func(ctx context.Context, i int) error { return b.parts[i].Refine(ctx) }, b.reduce)
 	r.gpu = b.reads.Collection.IsGpuIndex()
 	return r
+}
+
+func (b *searchState) groupPage(quota int64) *stageRequest {
+	return b.phase("group_page", 1, func(ctx context.Context, _ int) (err error) {
+		b.groupEnd, err = execution.PrepareGroupPage(ctx, b.parts, quota)
+		return err
+	}, b.reduce)
+}
+
+// A completed single-branch search keeps its release callback on the handle.
+// Move it back to the active stage so cancellation cannot release the retained
+// segment iterators while a physical worker is still reading them.
+func (h *SQHandle) resumeGroupPage(r *stageRequest) error {
+	h.scheduler.mu.Lock()
+	if err := context.Cause(h.ctx); err != nil {
+		h.scheduler.mu.Unlock()
+		return err
+	}
+	if len(r.entries) != 1 || h.run == nil || h.run.remaining != 0 || h.run.err != nil || len(h.releases) != 1 {
+		h.scheduler.mu.Unlock()
+		return invalidStage()
+	}
+	if err := h.submitLocked([]*stageRequest{r}); err != nil {
+		h.scheduler.mu.Unlock()
+		return err
+	}
+	r.release = h.releases[0]
+	h.releases = nil
+	run := h.run
+	h.scheduler.mu.Unlock()
+	<-run.done
+	return run.err
 }
 
 func (b *searchState) reduce() *stageRequest {

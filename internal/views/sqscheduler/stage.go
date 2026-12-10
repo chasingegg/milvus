@@ -48,6 +48,13 @@ func (h *SQHandle) submit(requests []*stageRequest) error {
 	if h.run != nil || len(requests) == 0 {
 		return invalidStage()
 	}
+	return h.submitLocked(requests)
+}
+
+// The first submission and each explicitly requested group page run on the
+// same RPC handle. The caller holds scheduler.mu through ownership transfer.
+func (h *SQHandle) submitLocked(requests []*stageRequest) error {
+	s := h.scheduler
 	now := time.Now()
 	if deadline, ok := h.ctx.Deadline(); ok && !now.Before(deadline) {
 		return context.DeadlineExceeded
@@ -73,7 +80,10 @@ func (h *SQHandle) submit(requests []*stageRequest) error {
 	s.sequence++
 	h.rank = s.sequence
 	h.run = &handleExecution{done: make(chan struct{}), remaining: len(requests)}
-	h.run.stopCancel = context.AfterFunc(h.ctx, h.notify)
+	// A late timer must only observe the execution it was registered for.
+	done := h.run.done
+	notify := func() { h.notify(done) }
+	h.run.stopCancel = context.AfterFunc(h.ctx, notify)
 	h.stages = make([]*stageRequest, len(requests))
 	for i, r := range requests {
 		r.owner, r.branch, r.enqueued = h, i, now
@@ -93,7 +103,7 @@ func (h *SQHandle) submit(requests []*stageRequest) error {
 	h.run.waitingSince = now
 	if !expires.IsZero() {
 		h.queueExpires = expires
-		h.queueTimer = time.AfterFunc(time.Until(expires), h.notify)
+		h.queueTimer = time.AfterFunc(time.Until(expires), notify)
 	}
 	s.observeDepth()
 	s.changed.Signal()

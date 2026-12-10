@@ -47,6 +47,9 @@ GetTopK(CSearchPlan plan);
 int64_t
 GetGroupSize(CSearchPlan plan);
 
+bool
+ConfigureGroupByIteration(CSearchPlan plan, int64_t segment_count);
+
 void
 SetSearchPlanTakeForOutputAllowed(CSearchPlan plan, bool allowed);
 

@@ -83,10 +83,10 @@ func (h *SQHandle) leaveAdmission() {
 	h.admission, h.waiter = nil, nil
 }
 
-func (h *SQHandle) notify() {
+func (h *SQHandle) notify(done <-chan struct{}) {
 	select {
 	case h.scheduler.canceled <- h:
-	case <-h.run.done:
+	case <-done:
 	}
 }
 

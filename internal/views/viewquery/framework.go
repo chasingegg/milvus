@@ -7,6 +7,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
+	"github.com/milvus-io/milvus/internal/util/searchutil/groupcursor"
 	"github.com/milvus-io/milvus/internal/util/shallowcopy"
 	"github.com/milvus-io/milvus/internal/views/execution"
 	"github.com/milvus-io/milvus/internal/views/optimizer"
@@ -110,7 +111,14 @@ func (f *coordinator) search(ctx context.Context, req *viewpb.SearchOnViewReques
 		return nil, err
 	}
 	h := begin.Payload
-	defer closeHandle(h, &err)
+	cursor := groupcursor.From(ctx)
+	defer func() {
+		if err == nil && cursor != nil && cursor.Next != nil {
+			cursor.Defer(h.Close)
+		} else {
+			closeHandle(h, &err)
+		}
+	}()
 	ctx = h.Context()
 	defer func() {
 		for _, in := range inputs {
@@ -153,6 +161,14 @@ func (f *coordinator) search(ctx context.Context, req *viewpb.SearchOnViewReques
 		if err != nil {
 			reads.Release()
 			return nil, err
+		}
+		grouped := len(search.GetGroupByFieldIds()) != 0 || search.GetGroupByFieldId() > 0
+		if grouped && FromSearchStream(ctx) && !input.IsAdvanced && reads.Scope == querypb.DataScope_Historical {
+			var quota int64
+			if cursor != nil {
+				quota = cursor.Initial
+			}
+			prepared.ConfigureGroupIteration(len(reads.Segments), quota)
 		}
 		inputs = append(inputs, sq.SearchSegmentsInput{Reads: reads, Plan: plan, Prepared: prepared})
 		indices = append(indices, i)
