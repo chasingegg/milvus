@@ -191,6 +191,16 @@ LoonFFIPropertiesSingleton::GetS3CrtQueueSizes() const {
 }
 
 void
+LoonFFIPropertiesSingleton::SetExternalS3UseCrt(bool use_crt) {
+    external_s3_use_crt_.store(use_crt, std::memory_order_relaxed);
+}
+
+bool
+LoonFFIPropertiesSingleton::GetExternalS3UseCrt() const {
+    return external_s3_use_crt_.load(std::memory_order_relaxed);
+}
+
+void
 LoonFFIPropertiesSingleton::SetExternalIopsConfig(uint32_t initial_rate,
                                                   uint32_t max_rate) {
     std::unique_lock cfg_lck(config_mutex_);

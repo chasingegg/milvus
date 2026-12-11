@@ -766,9 +766,15 @@ InjectExternalSpecProperties(
     int64_t collection_id,
     const std::string& external_source,
     const std::string& external_spec,
-    const milvus::storage::ExternalIopsConfig& iops_config) {
+    const milvus::storage::ExternalIopsConfig& iops_config,
+    bool s3_use_crt) {
     std::string extfs_prefix = std::string(PROPERTY_EXTFS_PREFIX) +
                                std::to_string(collection_id) + ".";
+
+    // Server policy wins over any previous extfs value and is deliberately
+    // absent from kAllowedExtfsSpecKeys. Never inherit the primary fs.* switch.
+    properties[extfs_prefix + "s3.use_crt"] =
+        std::string(s3_use_crt ? "true" : "false");
 
     // Only set registered boolean defaults. Storage has no fs.anonymous key.
     for (const auto& [name, is_bool] : kExtfsFields) {
@@ -1392,7 +1398,13 @@ InjectExternalSpecProperties(milvus_storage::api::Properties& properties,
         milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
             .GetExternalIopsConfig();
     const auto status = InjectExternalSpecProperties(
-        properties, collection_id, external_source, external_spec, iops_config);
+        properties,
+        collection_id,
+        external_source,
+        external_spec,
+        iops_config,
+        milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
+            .GetExternalS3UseCrt());
     if (!status.ok()) {
         ThrowInfo(milvus::InvalidParameter, "{}", status.message());
     }
@@ -1519,7 +1531,8 @@ loon_properties_inject_external_spec(LoonProperties* properties,
                                      const char* external_source,
                                      const char* external_spec,
                                      uint32_t iops_initial_rate,
-                                     uint32_t iops_max_rate) {
+                                     uint32_t iops_max_rate,
+                                     bool s3_use_crt) {
     if (properties == nullptr) {
         RETURN_ERROR(LOON_INVALID_ARGS, "properties is null");
     }
@@ -1549,7 +1562,8 @@ loon_properties_inject_external_spec(LoonProperties* properties,
                                          collection_id,
                                          external_source,
                                          external_spec ? external_spec : "",
-                                         iops_config);
+                                         iops_config,
+                                         s3_use_crt);
         if (!status.ok()) {
             RETURN_ERROR(LOON_INVALID_PROPERTIES, status.message());
         }

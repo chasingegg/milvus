@@ -85,6 +85,13 @@ class LoonFFIPropertiesSingleton {
     uint32_t
     GetS3CrtQueueSizes() const;
 
+    // External origin client selection is node-local and independent of fs.*.
+    void
+    SetExternalS3UseCrt(bool use_crt);
+
+    bool
+    GetExternalS3UseCrt() const;
+
     void
     SetExternalIopsConfig(uint32_t initial_rate, uint32_t max_rate);
 
@@ -138,6 +145,7 @@ class LoonFFIPropertiesSingleton {
     ArrowReaderLimits arrow_reader_limits_{};
     uint32_t s3_crt_queue_sizes_ = 125;
     ExternalIopsConfig external_iops_config_{};
+    std::atomic<bool> external_s3_use_crt_{true};
     std::atomic<int64_t> index_build_read_window_bytes_{0};
 };
 

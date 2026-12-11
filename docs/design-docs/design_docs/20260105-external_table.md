@@ -522,6 +522,48 @@ This applies to master, where Iceberg reuses the C++ filesystem. See the
 for deployment prerequisites and verification; the 3.0 Iceberg backend does not
 support this path.
 
+### External S3 client selection
+
+`common.storage.externalTable.s3.useCrt` selects the client used by
+milvus-storage for External Table S3-compatible origin reads:
+
+```yaml
+common:
+  storage:
+    externalTable:
+      s3:
+        useCrt: true
+```
+
+The default is `true` (AWS CRT). Set it to `false` to use the standard AWS
+S3 client, and restart the affected Milvus components. Configure the same value
+on QueryNode and DataNode workers, including index-build workers.
+
+This is a deployment policy, independent of the primary storage client and
+whether the primary storage is local or remote. It is not persisted in the
+collection schema or replicated through WAL. `external_spec.extfs` cannot
+override it. Azure/local filesystems ignore the S3 switch. If Talon serves a
+read, its transport remains governed by the Talon settings; this switch selects
+the S3 origin client.
+
+`minio.maxConnections` and `minio.crt_queue_sizes` also apply to external S3
+reads with either local or remote primary storage. They are inherited as
+`extfs.<collectionID>.max_connections` and
+`extfs.<collectionID>.s3.crt_queue_sizes`; `external_spec` cannot override them.
+The CRT queue size comes from the reading worker's configuration because the
+per-job `StorageConfig` protobuf has no such field. Configure it on all reader
+and index-build workers and restart them after changing it. Zero preserves
+the external capacity defaults (100 and 125).
+These values tune the selected client's corresponding settings; forwarding
+`maxConnections` does not make it a hard concurrency limit for CRT downloads.
+
+Go external-reader calls pass the setting explicitly through the external-spec
+C ABI. Native Segcore and IndexBuilder readers use the policy initialized at
+component startup. Both stamp `extfs.<collectionID>.s3.use_crt`, which storage
+resolves into its external filesystem configuration before choosing
+`ObjectCrtInputFile` or `ObjectInputFile`. The filesystem cache includes this
+setting in its key. No runtime watcher is registered; restart is required.
+
 ### 4.3.1 Paimon
 
 `paimon-table` uses the Paimon table root as `external_source` and reuses the

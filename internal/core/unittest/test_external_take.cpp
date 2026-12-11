@@ -63,6 +63,7 @@
 #include "segcore/SegmentGrowingImpl.h"
 #include "segcore/SegmentSealed.h"
 #include "segcore/search_result_export_c.h"
+#include "storage/storage_c.h"
 #include "storage/ThreadPools.h"
 #include "storage/Util.h"
 #include "storage/loon_ffi/external_spec_c.h"
@@ -94,6 +95,22 @@ class ScopedRejectRemoteVectorOutput {
     ~ScopedRejectRemoteVectorOutput() {
         SegcoreConfig::default_config().set_reject_remote_vector_output(
             old_value_);
+    }
+
+ private:
+    bool old_value_;
+};
+
+class ScopedExternalS3UseCrt {
+ public:
+    explicit ScopedExternalS3UseCrt(bool use_crt)
+        : old_value_(milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
+                         .GetExternalS3UseCrt()) {
+        SetExternalS3UseCrt(use_crt);
+    }
+
+    ~ScopedExternalS3UseCrt() {
+        SetExternalS3UseCrt(old_value_);
     }
 
  private:
@@ -3958,6 +3975,125 @@ TEST(InjectExtfsInheritedFields, MaxConnectionsNotOverridableBySpec) {
               "100");
 }
 
+TEST(InjectExtfsInheritedFields, NativeS3CapacityReachesStorageConfig) {
+    auto& singleton =
+        milvus::storage::LoonFFIPropertiesSingleton::GetInstance();
+    const auto previous = singleton.GetS3CrtQueueSizes();
+    auto restore =
+        folly::makeGuard([&] { singleton.SetS3CrtQueueSizes(previous); });
+    singleton.SetS3CrtQueueSizes(250);
+
+    for (const auto* storage_type : {"local", "remote"}) {
+        // QueryNode supplies the queue size directly; index jobs have no
+        // protobuf field and must inherit the worker's startup configuration.
+        for (const uint32_t queue_size : {0u, 375u}) {
+            for (const bool use_crt : {false, true}) {
+                ScopedExternalS3UseCrt policy(use_crt);
+                CStorageConfig input{};
+                input.storage_type = storage_type;
+                input.max_connections = 237;
+                input.crt_queue_sizes = queue_size;
+                auto props = MakeInternalPropertiesFromStorageConfig(input);
+                const auto expected_queue_size =
+                    queue_size == 0 ? 250u : queue_size;
+                EXPECT_EQ(milvus_storage::api::GetValueNoError<uint32_t>(
+                              props, PROPERTY_FS_S3_CRT_QUEUE_SIZES),
+                          expected_queue_size);
+                ::InjectExternalSpecProperties(
+                    *props,
+                    42,
+                    "s3://bucket/key",
+                    R"({"extfs":{"cloud_provider":"aws","region":"us-west-2","max_connections":"9999","s3.crt_queue_sizes":"9999"}})");
+                auto config = milvus_storage::FilesystemCache::resolve_config(
+                    props, "s3://s3.us-west-2.amazonaws.com/bucket/key");
+                ASSERT_TRUE(config.ok()) << config.status();
+                EXPECT_EQ(config->max_connections, 237u);
+                EXPECT_EQ(config->crt_queue_sizes, expected_queue_size);
+                EXPECT_EQ(config->s3_use_crt, use_crt);
+            }
+        }
+    }
+}
+
+TEST(InjectExtfsInheritedFields, UnsetS3CapacityUsesStorageDefaults) {
+    for (const bool typed : {false, true}) {
+        milvus_storage::api::Properties props;
+        for (const auto* key :
+             {PROPERTY_FS_MAX_CONNECTIONS, PROPERTY_FS_S3_CRT_QUEUE_SIZES}) {
+            if (typed) {
+                props[key] = uint32_t(0);
+            } else {
+                props[key] = std::string("0");
+            }
+        }
+        ::InjectExternalSpecProperties(
+            props,
+            42,
+            "s3://bucket/key",
+            R"({"extfs":{"cloud_provider":"aws","region":"us-west-2"}})");
+        EXPECT_EQ(props.count("extfs.42.max_connections"), 0u);
+        EXPECT_EQ(props.count("extfs.42.s3.crt_queue_sizes"), 0u);
+        auto config = milvus_storage::FilesystemCache::resolve_config(
+            std::make_shared<const milvus_storage::api::Properties>(props),
+            "s3://s3.us-west-2.amazonaws.com/bucket/key");
+        ASSERT_TRUE(config.ok()) << config.status();
+        EXPECT_EQ(config->max_connections, 100u);
+        EXPECT_EQ(config->crt_queue_sizes, 125u);
+    }
+}
+
+TEST(InjectExtfsInheritedFields, ExternalS3ClientSelection) {
+    for (const bool use_crt : {false, true}) {
+        ScopedExternalS3UseCrt policy(use_crt);
+        for (const auto* storage_type : {"local", "remote"}) {
+            milvus_storage::api::Properties props;
+            props["fs.storage_type"] = std::string(storage_type);
+            props["fs.s3.use_crt"] = !use_crt;
+            props["extfs.42.s3.use_crt"] =
+                std::string(use_crt ? "false" : "true");
+            const auto spec =
+                nlohmann::json{{"format", "parquet"},
+                               {"extfs",
+                                {{"cloud_provider", "aws"},
+                                 {"region", "us-west-2"},
+                                 {"s3.use_crt", use_crt ? "false" : "true"}}}};
+            ::InjectExternalSpecProperties(
+                props, 42, "s3://bucket/key", spec.dump());
+            EXPECT_EQ(std::get<std::string>(props.at("extfs.42.s3.use_crt")),
+                      use_crt ? "true" : "false");
+            EXPECT_EQ(std::get<bool>(props.at("fs.s3.use_crt")), !use_crt);
+            auto config = milvus_storage::FilesystemCache::resolve_config(
+                std::make_shared<const milvus_storage::api::Properties>(props),
+                "s3://s3.us-west-2.amazonaws.com/bucket/key");
+            ASSERT_TRUE(config.ok()) << config.status();
+            EXPECT_EQ(config->s3_use_crt, use_crt);
+        }
+    }
+}
+
+TEST(InjectExtfsInheritedFields, CAbiS3ClientSelectionIsCallLocal) {
+    for (const bool use_crt : {false, true}) {
+        ScopedExternalS3UseCrt native_policy(!use_crt);
+        LoonProperties properties{};
+        auto cleanup =
+            folly::makeGuard([&] { loon_properties_free(&properties); });
+        for (const bool requested : {use_crt, !use_crt}) {
+            auto result = loon_properties_inject_external_spec(
+                &properties, 42, "s3://bucket/key", "", 2000, 5000, requested);
+            const std::string error = result.message ? result.message : "";
+            const auto code = result.err_code;
+            loon_ffi_free_result(&result);
+            ASSERT_EQ(code, loon_errcode_success) << error;
+            EXPECT_STREQ(
+                loon_properties_get(&properties, "extfs.42.s3.use_crt"),
+                requested ? "true" : "false");
+            EXPECT_EQ(milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
+                          .GetExternalS3UseCrt(),
+                      !use_crt);
+        }
+    }
+}
+
 TEST(InjectExtfsInheritedFields, ExternalIopsDefaults) {
     ScopedExternalIopsConfig config(2000, 5000);
     milvus_storage::api::Properties props;
@@ -3990,7 +4126,7 @@ TEST(InjectExtfsInheritedFields, CAbiIopsConfigIsCallLocal) {
     LoonProperties properties{};
 
     auto result = loon_properties_inject_external_spec(
-        &properties, 42, "s3://my-bucket/key", "", 3000, 0);
+        &properties, 42, "s3://my-bucket/key", "", 3000, 0, true);
     const std::string error = result.message != nullptr ? result.message : "";
     EXPECT_EQ(result.err_code, loon_errcode_success) << error;
     loon_ffi_free_result(&result);
@@ -4417,7 +4553,8 @@ TEST(InjectExtfsAllowlist, TableSnapshotIDCAbiRoundTrip) {
             "s3://s3.amazonaws.com/bucket/key",
             spec.c_str(),
             2000,
-            5000);
+            5000,
+            true);
         const std::string error =
             result.message != nullptr ? result.message : "";
         EXPECT_EQ(result.err_code, loon_errcode_success) << error;
@@ -4465,7 +4602,8 @@ TEST(InjectExtfsAllowlist, InvalidTableSnapshotIDIsRejected) {
             "s3://s3.amazonaws.com/bucket/key",
             spec.c_str(),
             2000,
-            5000);
+            5000,
+            true);
         EXPECT_EQ(result.err_code, loon_errcode_invalid_properties);
         const std::string error =
             result.message != nullptr ? result.message : "";
@@ -4507,7 +4645,8 @@ TEST(InjectExtfsAllowlist, PaimonSnapshotIDSurvivesCABIConversion) {
         "s3://s3.amazonaws.com/bucket/key",
         R"({"format":"paimon-table","snapshot_id":"5320540205222981137"})",
         2000,
-        5000);
+        5000,
+        true);
     ASSERT_NE(loon_ffi_is_success(&result), 0);
     loon_ffi_free_result(&result);
 
@@ -4604,8 +4743,14 @@ TEST(InjectExtfsAllowlist, PaimonFormatPropertiesIgnoreFieldOrder) {
                     "{" + fields[0] + "," + fields[1] + "," + fields[2] + "}";
                 SCOPED_TRACE(spec);
                 LoonProperties props{nullptr, 0};
-                auto result = loon_properties_inject_external_spec(
-                    &props, 42, "s3://bucket/table", spec.c_str(), 2000, 5000);
+                auto result =
+                    loon_properties_inject_external_spec(&props,
+                                                         42,
+                                                         "s3://bucket/table",
+                                                         spec.c_str(),
+                                                         2000,
+                                                         5000,
+                                                         true);
                 if (valid) {
                     EXPECT_EQ(result.err_code, loon_errcode_success);
                     EXPECT_STREQ(
@@ -4920,7 +5065,8 @@ TEST(InjectExtfsAllowlist, NonBrokerRetainsTalonMode) {
         EXPECT_EQ(std::get<std::string>(props.at("extfs.42.talon.coordinator")),
                   "talon:1234");
         EXPECT_EQ(props.count("extfs.42.credential_endpoint"), 0u);
-        EXPECT_EQ(props.count("extfs.42.s3.use_crt"), 0u);
+        EXPECT_EQ(std::get<std::string>(props.at("extfs.42.s3.use_crt")),
+                  "true");
     }
 }
 

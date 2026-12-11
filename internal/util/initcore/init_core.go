@@ -165,6 +165,11 @@ func InitStorageV2FileSystem(params *paramtable.ComponentParam) error {
 	return InitRemoteArrowFileSystem(params)
 }
 
+// InitExternalS3UseCrt publishes the startup policy for native External Table readers.
+func InitExternalS3UseCrt(params *paramtable.ComponentParam) {
+	C.SetExternalS3UseCrt(C.bool(params.CommonCfg.ExternalTableS3UseCrt.GetAsBool()))
+}
+
 // InitExternalIopsConfig publishes the process-local policy used only when
 // External Table filesystem properties are injected.
 func InitExternalIopsConfig(params *paramtable.ComponentParam) error {
@@ -180,29 +185,34 @@ func InitLocalArrowFileSystem(path string) error {
 }
 
 func initLocalArrowFileSystem(path string, params *paramtable.ComponentParam) error {
-	cRootPath := C.CString(path)
-	cStorageType := C.CString("local")
-	cTalonCoordinator := C.CString(params.CommonCfg.StorageTalonCoordinator.GetValue())
-	defer C.free(unsafe.Pointer(cTalonCoordinator))
-	cTalonNamespace := C.CString(params.CommonCfg.TalonNamespace())
-	defer C.free(unsafe.Pointer(cTalonNamespace))
-	defer C.free(unsafe.Pointer(cRootPath))
-	defer C.free(unsafe.Pointer(cStorageType))
+	storageConfig, release := makeLocalArrowFileSystemConfig(path, params)
+	defer release()
+	status := C.InitArrowFileSystem(storageConfig)
+	return HandleCStatus(&status, "InitArrowFileSystem failed")
+}
+
+func makeLocalArrowFileSystemConfig(path string, params *paramtable.ComponentParam) (C.CStorageConfig, func()) {
 	storageConfig := C.CStorageConfig{
-		root_path:                       cRootPath,
-		storage_type:                    cStorageType,
 		talon_mode:                      C.uint32_t(params.CommonCfg.StorageTalonMode.GetAsUint32()),
 		talon_enabled_stages:            C.uint32_t(params.CommonCfg.StorageTalonEnabledStages.GetAsUint32()),
 		talon_small_read_threshold:      C.uint32_t(params.CommonCfg.StorageTalonSmallReadThreshold.GetAsUint32()),
-		talon_coordinator:               cTalonCoordinator,
-		talon_namespace:                 cTalonNamespace,
 		talon_block_size:                C.uint32_t(params.CommonCfg.StorageTalonBlockSize.GetAsUint32()),
 		talon_max_idle_per_addr:         C.uint32_t(params.CommonCfg.StorageTalonMaxIdlePerAddr.GetAsUint32()),
 		talon_enable_for_external_table: C.bool(params.CommonCfg.StorageTalonEnableForExternalTable.GetAsBool()),
-		crt_queue_sizes:                 C.uint32_t(params.MinioCfg.CRTQueueSizes.GetAsUint32()),
+		// External tables can use S3 even when the primary filesystem is local.
+		max_connections: C.uint32_t(params.MinioCfg.MaxConnections.GetAsInt()),
+		crt_queue_sizes: C.uint32_t(params.MinioCfg.CRTQueueSizes.GetAsUint32()),
 	}
-	status := C.InitArrowFileSystem(storageConfig)
-	return HandleCStatus(&status, "InitArrowFileSystem failed")
+	storageConfig.root_path = C.CString(path)
+	storageConfig.storage_type = C.CString("local")
+	storageConfig.talon_coordinator = C.CString(params.CommonCfg.StorageTalonCoordinator.GetValue())
+	storageConfig.talon_namespace = C.CString(params.CommonCfg.TalonNamespace())
+	return storageConfig, func() {
+		C.free(unsafe.Pointer(storageConfig.talon_coordinator))
+		C.free(unsafe.Pointer(storageConfig.talon_namespace))
+		C.free(unsafe.Pointer(storageConfig.root_path))
+		C.free(unsafe.Pointer(storageConfig.storage_type))
+	}
 }
 
 func InitRemoteArrowFileSystem(params *paramtable.ComponentParam) error {

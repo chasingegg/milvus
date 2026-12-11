@@ -2063,6 +2063,75 @@ func TestInjectExternalSpecProperties_AppliesExternalIops(t *testing.T) {
 	assert.Empty(t, loonPropertyString(props, "fs.iops_max_rate"))
 }
 
+func TestInjectExternalSpecProperties_AppliesExternalS3UseCrt(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	key := params.CommonCfg.ExternalTableS3UseCrt.Key
+	t.Cleanup(func() { params.Reset(key) })
+
+	for _, storageType := range []string{"local", "remote"} {
+		t.Run(storageType, func(t *testing.T) {
+			config := &indexpb.StorageConfig{
+				StorageType: storageType,
+				BucketName:  "primary-bucket",
+				RootPath:    t.TempDir(),
+			}
+			props, err := MakePropertiesFromStorageConfig(config, nil)
+			require.NoError(t, err)
+			defer FreeProperties(props)
+			primaryValue := loonPropertyString(props, PropertyFSS3UseCRT)
+			for _, value := range []string{"false", "true", "false"} {
+				require.NoError(t, params.Save(key, value))
+				// A persisted spec that bypasses admission cannot override server policy.
+				specValue := "true"
+				if value == "true" {
+					specValue = "false"
+				}
+				spec := `{"format":"parquet","extfs":{"s3.use_crt":"` + specValue + `"}}`
+				require.NoError(t, injectExternalSpecProperties(props, 42, "s3://my-bucket/key", spec))
+				assert.Equal(t, value, loonPropertyString(props, "extfs.42.s3.use_crt"))
+				assert.Equal(t, primaryValue, loonPropertyString(props, PropertyFSS3UseCRT))
+			}
+		})
+	}
+}
+
+func TestInjectExternalSpecProperties_PreservesS3Capacity(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	key := params.MinioCfg.CRTQueueSizes.Key
+	previous := params.MinioCfg.CRTQueueSizes.GetValue()
+	t.Cleanup(func() { require.NoError(t, params.Save(key, previous)) })
+
+	for _, storageType := range []string{"local", "remote"} {
+		for _, tc := range []struct {
+			name                         string
+			maxConnections               uint32
+			queueSizes, wantMax, wantCRT string
+		}{
+			{name: "configured", maxConnections: 237, queueSizes: "250", wantMax: "237", wantCRT: "250"},
+			{name: "different values", maxConnections: 321, queueSizes: "375", wantMax: "321", wantCRT: "375"},
+			{name: "unset", queueSizes: "0"},
+		} {
+			t.Run(storageType+"/"+tc.name, func(t *testing.T) {
+				require.NoError(t, params.Save(key, tc.queueSizes))
+				props, err := MakePropertiesFromStorageConfig(&indexpb.StorageConfig{
+					StorageType: storageType, RootPath: t.TempDir(), MaxConnections: tc.maxConnections,
+				}, nil)
+				require.NoError(t, err)
+				defer FreeProperties(props)
+				assert.Equal(t, tc.wantMax, loonPropertyString(props, PropertyFSMaxConnections))
+				assert.Equal(t, tc.wantCRT, loonPropertyString(props, PropertyFSS3CRTQueueSizes))
+				// A source spec cannot override deployment capacity, including unset values.
+				require.NoError(t, injectExternalSpecProperties(props, 42, "s3://bucket/key",
+					`{"format":"parquet","extfs":{"max_connections":"9999","s3.crt_queue_sizes":"9999"}}`))
+				assert.Equal(t, tc.wantMax, loonPropertyString(props, "extfs.42.max_connections"))
+				assert.Equal(t, tc.wantCRT, loonPropertyString(props, "extfs.42.s3.crt_queue_sizes"))
+			})
+		}
+	}
+}
+
 func TestInjectExternalSpecProperties_Boundaries(t *testing.T) {
 	require.Error(t, injectExternalSpecProperties(nil, 42, "s3://my-bucket/key", ""))
 

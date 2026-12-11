@@ -558,6 +558,22 @@ func TestQueryCoordAutoRelease(t *testing.T) {
 	assert.Equal(t, 10*time.Second, params.AutoReleaseCheckInterval.GetAsDuration(time.Second))
 }
 
+func TestComponentParam_ExternalTableS3UseCrt(t *testing.T) {
+	base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil))
+	t.Cleanup(base.mgr.Close)
+	require.NoError(t, base.Save("localStorage.path", t.TempDir()))
+	params := &ComponentParam{}
+	params.Init(base)
+	setting := &params.CommonCfg.ExternalTableS3UseCrt
+	assert.True(t, setting.GetAsBool())
+	for _, value := range []string{"false", "true"} {
+		require.NoError(t, params.Save("common.storage.externalTable.s3.useCrt", value))
+		assert.Equal(t, value == "true", setting.GetAsBool())
+	}
+	require.NoError(t, params.Reset(setting.Key))
+	assert.True(t, setting.GetAsBool())
+}
+
 func TestComponentParam_StorageIopsParams(t *testing.T) {
 	params := &ComponentParam{}
 	params.Init(NewBaseTable(SkipRemote(true), SkipEnv(true)))

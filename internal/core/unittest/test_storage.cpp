@@ -1305,7 +1305,8 @@ TEST(StorageTalonConfig, PropertiesFollowStorageConfig) {
         "s3://s3.amazonaws.com/bucket/data/",
         "",
         2000,
-        5000);
+        5000,
+        true);
     EXPECT_EQ(result.err_code, loon_errcode_success) << result.message;
     loon_ffi_free_result(&result);
     EXPECT_STREQ(loon_properties_get(&ffi_properties, "extfs.42.talon.mode"),

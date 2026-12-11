@@ -219,6 +219,8 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 		return err
 	}
 
+	InitExternalS3UseCrt(paramtable.Get())
+
 	// Publish the External Table IOPS policy once for native Segcore readers.
 	err = InitExternalIopsConfig(paramtable.Get())
 	if err != nil {

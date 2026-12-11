@@ -725,6 +725,30 @@ func TestUpdateLoadFieldDataReadWindowSizeBytes(t *testing.T) {
 	assert.EqualValues(t, 16*1024*1024, getLoadFieldDataReadWindowSizeBytes())
 }
 
+func TestLocalArrowFileSystemConfigPreservesExternalS3Tuning(t *testing.T) {
+	base := paramtable.NewBaseTable(paramtable.SkipRemote(true), paramtable.SkipEnv(true), paramtable.Files(nil))
+	require.NoError(t, base.Save("localStorage.path", t.TempDir()))
+	params := &paramtable.ComponentParam{}
+	params.Init(base)
+	for _, tc := range []struct {
+		name                       string
+		maxConnections, queueSizes uint32
+	}{
+		{name: "configured", maxConnections: 237, queueSizes: 250},
+		{name: "different values", maxConnections: 321, queueSizes: 375},
+		{name: "unset"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, params.Save(params.MinioCfg.MaxConnections.Key, strconv.FormatUint(uint64(tc.maxConnections), 10)))
+			require.NoError(t, params.Save(params.MinioCfg.CRTQueueSizes.Key, strconv.FormatUint(uint64(tc.queueSizes), 10)))
+			config, release := makeLocalArrowFileSystemConfig(t.TempDir(), params)
+			defer release()
+			assert.Equal(t, tc.maxConnections, uint32(config.max_connections))
+			assert.Equal(t, tc.queueSizes, uint32(config.crt_queue_sizes))
+		})
+	}
+}
+
 func TestInitStorageV2FileSystemUsesProvidedLocalConfig(t *testing.T) {
 	for _, tc := range []struct {
 		key   string

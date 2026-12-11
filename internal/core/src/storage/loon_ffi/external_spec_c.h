@@ -12,6 +12,7 @@
 extern "C" {
 #endif
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #include "milvus-storage/ffi_c.h"
@@ -24,7 +25,7 @@ extern "C" {
  * produced by loon_properties_create from StorageConfig), this function
  * parses external_source + external_spec and appends:
  *   - extfs.{collection_id}.* storage-layer properties (credentials,
- *     explicit endpoint mapping, process-local IOPS policy, AWS-form
+ *     explicit endpoint mapping, process-local IOPS/client policy, AWS-form
  *     rewrite, Tier-1/2 derivation)
  *   - format-layer properties derived from spec.format (e.g.
  *     reader.exttable.snapshot_id when format="iceberg-table")
@@ -42,7 +43,8 @@ loon_properties_inject_external_spec(LoonProperties* properties,
                                      const char* external_source,
                                      const char* external_spec,
                                      uint32_t iops_initial_rate,
-                                     uint32_t iops_max_rate);
+                                     uint32_t iops_max_rate,
+                                     bool s3_use_crt);
 
 #ifdef __cplusplus
 }

@@ -450,6 +450,7 @@ type commonConfig struct {
 	StoragePathPrefix                   ParamItem `refreshable:"false"`
 	StorageZstdConcurrency              ParamItem `refreshable:"false"`
 	StorageReadRetryAttempts            ParamItem `refreshable:"true"`
+	ExternalTableS3UseCrt               ParamItem `refreshable:"false"`
 	StorageIopsInitialRate              ParamItem `refreshable:"false"`
 	StorageIopsMaxRate                  ParamItem `refreshable:"false"`
 	StorageTalonMode                    ParamItem `refreshable:"false"`
@@ -1692,6 +1693,15 @@ Rows whose child elements are all null are always promoted to row-level null for
 		Export: true,
 	}
 	p.StorageTalonMaxIdlePerAddr.Init(base.mgr)
+
+	p.ExternalTableS3UseCrt = ParamItem{
+		Key:          "common.storage.externalTable.s3.useCrt",
+		Version:      "3.0.1",
+		DefaultValue: "true",
+		Doc:          "Use the AWS CRT client for External Table S3-compatible origin reads. Set to false to use the standard S3 client. Requires a restart.",
+		Export:       true,
+	}
+	p.ExternalTableS3UseCrt.Init(base.mgr)
 
 	p.StorageIopsInitialRate = ParamItem{
 		Key:          "common.storage.iops.initialRate",

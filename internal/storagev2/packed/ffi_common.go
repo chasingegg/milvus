@@ -51,6 +51,9 @@ var ErrLoonTransient = errors.New("loon FFI transient error")
 // callers' retry guards must terminate on it.
 var ErrLoonPermanent = errors.New("loon FFI permanent error")
 
+// The pinned milvus-storage registry supports this key, but ffi_c.h does not export it.
+const PropertyFSS3CRTQueueSizes = "fs.s3.crt_queue_sizes"
+
 // Property keys exported by milvus-storage/ffi_c.h.
 var (
 	PropertyFSAddress             = C.GoString(C.loon_properties_fs_address)
@@ -244,6 +247,13 @@ func MakePropertiesFromStorageConfig(storageConfig *indexpb.StorageConfig, extra
 	if maxConns := storageConfig.GetMaxConnections(); maxConns > 0 {
 		keys = append(keys, PropertyFSMaxConnections)
 		values = append(values, strconv.FormatUint(uint64(maxConns), 10))
+	}
+	// StorageConfig has no CRT queue field. Match native per-job readers by
+	// taking it from this node's config, including when primary storage is local.
+	// External-spec injection inherits this value into extfs.<collectionID>.*.
+	if queueSizes := paramtable.Get().MinioCfg.CRTQueueSizes.GetAsUint32(); queueSizes > 0 {
+		keys = append(keys, PropertyFSS3CRTQueueSizes)
+		values = append(values, strconv.FormatUint(uint64(queueSizes), 10))
 	}
 
 	// Add TLS min version (skip "default" — consistent with C++ layer filtering)
@@ -447,6 +457,7 @@ func injectExternalSpecProperties(properties *C.LoonProperties, collectionID int
 		cSpec,
 		C.uint32_t(params.CommonCfg.StorageIopsInitialRate.GetAsUint32()),
 		C.uint32_t(params.CommonCfg.StorageIopsMaxRate.GetAsUint32()),
+		C.bool(params.CommonCfg.ExternalTableS3UseCrt.GetAsBool()),
 	)
 	if err := HandleLoonFFIResult(result); err != nil {
 		return merr.WrapErrStorage(err, "loon inject_external_spec failed")
