@@ -77,6 +77,7 @@ struct SearchInfo {
     std::shared_ptr<const IStructElementOffsets> struct_element_offsets_{
         nullptr};  // For element-level search
     bool global_refine_enable_{false};
+    uint32_t calc_dist_by_ids_chunk_pin_batch_size_{0};
     float search_topk_ratio_{0.0f};
     float refine_topk_ratio_{0.0f};
     // Number of rows visible to a growing-segment search, in logical row space.

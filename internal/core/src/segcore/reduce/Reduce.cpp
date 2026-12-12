@@ -398,6 +398,8 @@ ReduceHelper::RefineOneSegment(SearchResult* search_result,
     std::vector<size_t> indices;
     std::vector<float> new_distances;
     auto query_dataset = std::make_shared<knowhere::DataSet>();
+    query_dataset->SetCalcDistByIDsChunkPinBatchSize(
+        plan_->plan_node_->search_info_.calc_dist_by_ids_chunk_pin_batch_size_);
     query_dataset->SetRows(1);
     query_dataset->SetDim(dim);
     query_dataset->SetTensorBeginId(0);

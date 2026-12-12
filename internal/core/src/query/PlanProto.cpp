@@ -14,6 +14,7 @@
 #include <google/protobuf/descriptor.h>
 #include <google/protobuf/message.h>
 #include <algorithm>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <cmath>
@@ -45,6 +46,7 @@
 #include "knowhere/comp/index_param.h"
 #include "knowhere/comp/materialized_view.h"
 #include "knowhere/config.h"
+#include "knowhere/dataset.h"
 #include "log/Log.h"
 #include "nlohmann/json.hpp"
 #include "nlohmann/json_fwd.hpp"
@@ -141,6 +143,22 @@ ProtoParser::ParseSearchInfo(const planpb::VectorANNS& anns_proto) {
     search_info.search_params_ =
         nlohmann::json::parse(query_info_proto.search_params());
     ParseStrictGroupSettings(search_info);
+    auto& params = search_info.search_params_;
+    constexpr auto key = knowhere::DataSet::kCalcDistByIDsChunkPinBatchSize;
+    if (auto it = params.find(key); it != params.end()) {
+        // Numeric strings are also accepted from clients with string-valued parameters.
+        const auto value =
+            it->is_string() ? it->get<std::string>() : it->dump();
+        const auto* end = value.data() + value.size();
+        const auto result =
+            std::from_chars(value.data(),
+                            end,
+                            search_info.calc_dist_by_ids_chunk_pin_batch_size_);
+        if (result.ec != std::errc{} || result.ptr != end) {
+            ThrowInfo(InvalidParameter, "{} must be a nonnegative uint32", key);
+        }
+        params.erase(it);
+    }
     search_info.materialized_view_involved =
         query_info_proto.materialized_view_involved();
     // currently, iterative filter does not support range search

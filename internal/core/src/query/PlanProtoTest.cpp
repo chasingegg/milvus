@@ -29,6 +29,7 @@
 #include "common/Schema.h"
 #include "common/Types.h"
 #include "knowhere/comp/index_param.h"
+#include "knowhere/dataset.h"
 #include "pb/plan.pb.h"
 #include "pb/schema.pb.h"
 #include "plan/PlanNode.h"
@@ -518,6 +519,33 @@ TEST(PlanProto, BloomBlobMovesFromOwnedScoreFunction) {
     scorer.reset();
     bloom_expr.reset();
     EXPECT_TRUE(weak_blob.expired());
+}
+
+TEST(PlanProto, CalcDistByIDsChunkPinBatchSize) {
+    using namespace milvus;
+    auto schema = BuildSchema();
+    auto field_id = schema->get_field_id(FieldName("fakevec"));
+    auto node = BuildSearchPlanNode(2.0f, 1.5f, field_id);
+    auto* info = node.mutable_vector_anns()->mutable_query_info();
+    constexpr auto key = knowhere::DataSet::kCalcDistByIDsChunkPinBatchSize;
+    auto parse = [&]() {
+        return query::ProtoParser(schema).PlanNodeFromProto(node);
+    };
+    EXPECT_EQ(parse()->search_info_.calc_dist_by_ids_chunk_pin_batch_size_, 0);
+    for (const auto& value : knowhere::Json::array({0, 7, "384", UINT32_MAX})) {
+        info->set_search_params(
+            knowhere::Json{{key, value}, {"ef", 128}}.dump());
+        auto parsed = parse();
+        EXPECT_EQ(parsed->search_info_.calc_dist_by_ids_chunk_pin_batch_size_,
+                  value.is_string() ? 384u : value.get<uint32_t>());
+        EXPECT_EQ(parsed->search_info_.search_params_,
+                  (knowhere::Json{{"ef", 128}}));
+    }
+    for (const auto& value : knowhere::Json::array(
+             {-1, 4294967296ULL, 1.5, "2x", "", true, nullptr})) {
+        info->set_search_params(knowhere::Json{{key, value}}.dump());
+        EXPECT_THROW(parse(), SegcoreError);
+    }
 }
 
 TEST(PlanProto, RejectsGlobalRefineRatiosBelowOne) {
