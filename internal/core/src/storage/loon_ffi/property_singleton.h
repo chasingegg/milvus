@@ -48,6 +48,7 @@ struct PropertiesOptions {
 class LoonFFIPropertiesSingleton {
  private:
     friend class StorageTalonConfig_PropertiesFollowStorageConfig_Test;
+    friend class ExternalIndexStorage_ClientSelection_Test;
 
     LoonFFIPropertiesSingleton();
 
@@ -91,6 +92,13 @@ class LoonFFIPropertiesSingleton {
 
     bool
     GetExternalS3UseCrt() const;
+
+    // Index artifacts belong to the primary filesystem even for External Tables.
+    void
+    SetExternalIndexS3UseCrt(bool use_crt);
+
+    std::shared_ptr<const milvus_storage::api::Properties>
+    GetIndexProperties(bool is_external_collection) const;
 
     void
     SetExternalIopsConfig(uint32_t initial_rate, uint32_t max_rate);
@@ -146,6 +154,7 @@ class LoonFFIPropertiesSingleton {
     uint32_t s3_crt_queue_sizes_ = 125;
     ExternalIopsConfig external_iops_config_{};
     std::atomic<bool> external_s3_use_crt_{true};
+    std::atomic<bool> external_index_s3_use_crt_{true};
     std::atomic<int64_t> index_build_read_window_bytes_{0};
 };
 

@@ -1384,6 +1384,7 @@ common:
     externalTable:
       s3:
         useCrt: true # Use AWS CRT for External Table S3-compatible origin reads; false uses the standard S3 client. Requires a restart.
+        indexUseCrt: true # Load External Table indexes from Milvus S3 storage with AWS CRT. Set to false for the standard S3 client. Restart QueryNode after changing this setting.
     iops:
       # Initial ObjectStore request rate used by the Lance AIMD limiter for External Table reads.
       # The value must be greater than 0. Values above a positive maxRate are reduced to maxRate.

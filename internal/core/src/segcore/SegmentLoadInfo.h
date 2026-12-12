@@ -612,6 +612,11 @@ class SegmentLoadInfo {
         return info_.collectionid();
     }
 
+    [[nodiscard]] bool
+    IsExternalCollection() const {
+        return external_;
+    }
+
     [[nodiscard]] int64_t
     GetDbID() const {
         return info_.dbid();

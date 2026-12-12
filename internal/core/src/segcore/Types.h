@@ -44,6 +44,7 @@ struct LoadIndexInfo {
     // The element type of the field. It's not DataType::NONE if field_type is array/vector_array.
     DataType element_type;
     bool enable_mmap;
+    bool is_external_collection{false};
     std::string mmap_dir_path;
     int64_t index_id;
     int64_t index_build_id;
@@ -99,6 +100,7 @@ struct LoadIndexInfo {
           field_type(other.field_type),
           element_type(other.element_type),
           enable_mmap(other.enable_mmap),
+          is_external_collection(other.is_external_collection),
           mmap_dir_path(other.mmap_dir_path),
           index_id(other.index_id),
           index_build_id(other.index_build_id),
@@ -134,6 +136,7 @@ struct LoadIndexInfo {
             field_type = other.field_type;
             element_type = other.element_type;
             enable_mmap = other.enable_mmap;
+            is_external_collection = other.is_external_collection;
             mmap_dir_path = other.mmap_dir_path;
             index_id = other.index_id;
             index_build_id = other.index_build_id;

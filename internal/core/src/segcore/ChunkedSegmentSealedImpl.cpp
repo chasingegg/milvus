@@ -6668,7 +6668,8 @@ CreateTextIndexCacheSlot(milvus::OpContext* op_ctx,
                          const proto::indexcgo::LoadTextIndexInfo& info_proto,
                          int64_t segment_id,
                          int64_t num_rows,
-                         const std::string& shard) {
+                         const std::string& shard,
+                         bool is_external_collection) {
     // Check for cancellation before starting
     CheckCancellation(op_ctx,
                       segment_id,
@@ -6687,7 +6688,7 @@ CreateTextIndexCacheSlot(milvus::OpContext* op_ctx,
     auto remote_chunk_manager =
         milvus::storage::RemoteChunkManagerSingleton::GetInstance()
             .GetRemoteChunkManager();
-    auto fs = milvus::segcore::GetDefaultArrowFileSystem();
+    auto fs = GetIndexArrowFileSystem(is_external_collection);
     AssertInfo(fs != nullptr, "arrow file system is null");
 
     milvus::Config config;
@@ -6754,6 +6755,7 @@ ChunkedSegmentSealedImpl::BuildTextIndexFromFiles(
                        IndexIdentity::PreBuiltIndex(info_proto->buildid())};
     const auto num_rows = segment_load_info.GetNumOfRows();
     const auto& shard = segment_load_info.GetInsertChannel();
+    const bool is_external = segment_load_info.IsExternalCollection();
     const bool lazy =
         SegcoreConfig::default_config().get_lazy_index_slot_enabled() &&
         getCacheWarmupPolicy(info_proto->warmup_policy(),
@@ -6761,8 +6763,8 @@ ChunkedSegmentSealedImpl::BuildTextIndexFromFiles(
                              /*is_index=*/true) ==
             CacheWarmupPolicy::CacheWarmupPolicy_Disable;
     if (!lazy) {
-        auto resolved =
-            CreateTextIndexCacheSlot(op_ctx, *info_proto, id_, num_rows, shard);
+        auto resolved = CreateTextIndexCacheSlot(
+            op_ctx, *info_proto, id_, num_rows, shard, is_external);
         IndexCapabilityEntry meta{key};
         meta.family = std::move(resolved.family);
         meta.value_type = resolved.value_type;
@@ -6777,9 +6779,10 @@ ChunkedSegmentSealedImpl::BuildTextIndexFromFiles(
     IndexInventory::Factory factory = [metadata = std::move(metadata),
                                        segment_id = id_,
                                        num_rows,
-                                       shard](milvus::OpContext* ctx) {
+                                       shard,
+                                       is_external](milvus::OpContext* ctx) {
         return CreateTextIndexCacheSlot(
-            ctx, *metadata, segment_id, num_rows, shard);
+            ctx, *metadata, segment_id, num_rows, shard, is_external);
     };
     return std::make_shared<IndexInventory::Entry>(std::move(registration),
                                                    std::move(factory));
@@ -6790,7 +6793,7 @@ ChunkedSegmentSealedImpl::BuildJsonKeyStatsIndex(
     milvus::OpContext* op_ctx,
     const std::shared_ptr<milvus::proto::indexcgo::LoadJsonKeyIndexInfo>&
         info_proto,
-    const std::string& shard) {
+    const SegmentLoadInfo& segment_load_info) {
     auto field_id = milvus::FieldId(info_proto->fieldid());
     CheckCancellation(op_ctx,
                       id_,
@@ -6824,11 +6827,11 @@ ChunkedSegmentSealedImpl::BuildJsonKeyStatsIndex(
     auto remote_chunk_manager =
         milvus::storage::RemoteChunkManagerSingleton::GetInstance()
             .GetRemoteChunkManager();
-    auto fs = milvus::segcore::GetDefaultArrowFileSystem();
+    auto fs = GetIndexArrowFileSystem(segment_load_info.IsExternalCollection());
     AssertInfo(fs != nullptr, "arrow file system is null");
 
     milvus::segcore::storagev2translator::JsonStatsLoadInfo load_info{
-        segment_instance_uid(), id_, shard};
+        segment_instance_uid(), id_, segment_load_info.GetInsertChannel()};
     std::unique_ptr<
         milvus::cachinglayer::Translator<milvus::index::JsonKeyStats>>
         translator = std::make_unique<
@@ -6874,8 +6877,8 @@ ChunkedSegmentSealedImpl::LoadBatchJsonKeyIndexes(
                  info = info_proto,
                  &segment_load_info,
                  &committer]() {
-                    auto slot = BuildJsonKeyStatsIndex(
-                        op_ctx, info, segment_load_info.GetInsertChannel());
+                    auto slot =
+                        BuildJsonKeyStatsIndex(op_ctx, info, segment_load_info);
                     if (slot == nullptr) {
                         return;
                     }

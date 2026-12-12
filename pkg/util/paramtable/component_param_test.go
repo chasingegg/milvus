@@ -574,6 +574,26 @@ func TestComponentParam_ExternalTableS3UseCrt(t *testing.T) {
 	assert.True(t, setting.GetAsBool())
 }
 
+func TestComponentParam_ExternalTableS3IndexUseCrt(t *testing.T) {
+	base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil))
+	t.Cleanup(base.mgr.Close)
+	require.NoError(t, base.Save("localStorage.path", t.TempDir()))
+	params := &ComponentParam{}
+	params.Init(base)
+	origin := &params.CommonCfg.ExternalTableS3UseCrt
+	index := &params.CommonCfg.ExternalTableS3IndexUseCrt
+	require.Equal(t, "common.storage.externalTable.s3.indexUseCrt", index.Key)
+	assert.True(t, index.GetAsBool())
+	require.NoError(t, params.Save(origin.Key, "false"))
+	assert.True(t, index.GetAsBool())
+	require.NoError(t, params.Save(index.Key, "false"))
+	require.NoError(t, params.Save(origin.Key, "true"))
+	assert.False(t, index.GetAsBool())
+	assert.True(t, origin.GetAsBool())
+	require.NoError(t, params.Reset(index.Key))
+	assert.True(t, index.GetAsBool())
+}
+
 func TestComponentParam_StorageIopsParams(t *testing.T) {
 	params := &ComponentParam{}
 	params.Init(NewBaseTable(SkipRemote(true), SkipEnv(true)))

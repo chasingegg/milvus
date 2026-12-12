@@ -291,6 +291,12 @@ SetExternalS3UseCrt(bool use_crt) {
         .SetExternalS3UseCrt(use_crt);
 }
 
+void
+SetExternalIndexS3UseCrt(bool use_crt) {
+    milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
+        .SetExternalIndexS3UseCrt(use_crt);
+}
+
 CStatus
 InitExternalIopsConfig(uint32_t initial_rate, uint32_t max_rate) {
     try {

@@ -9,10 +9,11 @@
 
 namespace milvus::segcore {
 
+namespace {
+
 milvus_storage::ArrowFileSystemPtr
-GetDefaultArrowFileSystem() {
-    auto props =
-        storage::LoonFFIPropertiesSingleton::GetInstance().GetProperties();
+ResolvePrimaryFileSystem(
+    const std::shared_ptr<const milvus_storage::api::Properties>& props) {
     if (!props) {
         ThrowInfo(
             ErrorCode::UnexpectedError,
@@ -30,6 +31,21 @@ GetDefaultArrowFileSystem() {
                   error.what());
     }
     return result.ValueOrDie();
+}
+
+}  // namespace
+
+milvus_storage::ArrowFileSystemPtr
+GetDefaultArrowFileSystem() {
+    return ResolvePrimaryFileSystem(
+        storage::LoonFFIPropertiesSingleton::GetInstance().GetProperties());
+}
+
+milvus_storage::ArrowFileSystemPtr
+GetIndexArrowFileSystem(bool is_external_collection) {
+    return ResolvePrimaryFileSystem(
+        storage::LoonFFIPropertiesSingleton::GetInstance().GetIndexProperties(
+            is_external_collection));
 }
 
 }  // namespace milvus::segcore

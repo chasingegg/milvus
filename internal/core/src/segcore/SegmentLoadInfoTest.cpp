@@ -329,6 +329,25 @@ TEST_F(SegmentLoadInfoTest, IndexInfo) {
     EXPECT_TRUE(empty_infos.empty());
 }
 
+TEST_F(SegmentLoadInfoTest, IndexLoadRetainsCollectionKind) {
+    // A manifest or the index path alone cannot distinguish an External Table.
+    for (bool external : {false, true}) {
+        schema_->set_external_source(external ? "s3://bucket/table" : "");
+        SegmentLoadInfo info(proto_, schema_);
+        EXPECT_EQ(info.IsExternalCollection(), external);
+        const auto indexes = info.GetFieldIndexInfos(FieldId(101));
+        ASSERT_EQ(indexes.size(), 1);
+        EXPECT_EQ(indexes.front().is_external_collection, external);
+        // A lazy slot copies the metadata again for each load attempt.
+        LoadIndexInfo copied(indexes.front());
+        EXPECT_EQ(copied.is_external_collection, external);
+        LoadIndexInfo assigned;
+        assigned.is_external_collection = !external;
+        assigned = copied;
+        EXPECT_EQ(assigned.is_external_collection, external);
+    }
+}
+
 TEST_F(SegmentLoadInfoTest, LoadIndexInfoCopyPreservesIndexStorePathVersion) {
     LoadIndexInfo original;
     original.index_store_path_version = proto::index::IndexStorePathVersion::

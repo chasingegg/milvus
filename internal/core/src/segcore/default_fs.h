@@ -21,4 +21,8 @@ namespace milvus::segcore {
 milvus_storage::ArrowFileSystemPtr
 GetDefaultArrowFileSystem();
 
+// Resolve index artifacts on primary storage, applying only the index policy.
+milvus_storage::ArrowFileSystemPtr
+GetIndexArrowFileSystem(bool is_external_collection);
+
 }  // namespace milvus::segcore

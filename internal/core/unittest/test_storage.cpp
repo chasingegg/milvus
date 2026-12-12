@@ -960,6 +960,53 @@ TEST(StorageTalonConfig, OrdinaryFilesystemUsesConfiguredStages) {
 
 namespace milvus::storage {
 
+TEST(ExternalIndexStorage, ClientSelection) {
+    LoonFFIPropertiesSingleton singleton;
+    EXPECT_EQ(singleton.GetIndexProperties(true), nullptr);
+    CStorageConfig input{};
+    input.storage_type = "minio";
+    input.cloud_provider = "aws";
+    input.address = "s3.us-west-2.amazonaws.com";
+    input.bucket_name = "milvus-indexes";
+    input.root_path = "files";
+    input.max_connections = 237;
+    input.crt_queue_sizes = 375;
+    singleton.Init(input);
+    auto base = singleton.GetProperties();
+    const auto original = *base;
+    auto primary = milvus_storage::FilesystemCache::resolve_config(base, "");
+    ASSERT_TRUE(primary.ok()) << primary.status();
+    ASSERT_TRUE(primary->s3_use_crt);
+    EXPECT_EQ(singleton.GetIndexProperties(true), base);
+
+    for (bool origin_crt : {false, true}) {
+        singleton.SetExternalS3UseCrt(origin_crt);
+        for (bool index_crt : {false, true}) {
+            singleton.SetExternalIndexS3UseCrt(index_crt);
+            auto props = singleton.GetIndexProperties(true);
+            auto config =
+                milvus_storage::FilesystemCache::resolve_config(props, "");
+            ASSERT_TRUE(config.ok()) << config.status();
+            EXPECT_EQ(config->s3_use_crt, index_crt);
+            EXPECT_EQ(config->bucket_name, "milvus-indexes");
+            EXPECT_EQ(config->root_path, "files");
+            EXPECT_EQ(config->max_connections, 237u);
+            EXPECT_EQ(config->crt_queue_sizes, 375u);
+            EXPECT_EQ(config->GetCacheKey() == primary->GetCacheKey(),
+                      index_crt);
+            EXPECT_EQ(singleton.GetExternalS3UseCrt(), origin_crt);
+            EXPECT_EQ(singleton.GetIndexProperties(false), base);
+            EXPECT_EQ(*singleton.GetProperties(), original);
+        }
+    }
+
+    LoonFFIPropertiesSingleton local;
+    input.storage_type = "local";
+    local.Init(input);
+    local.SetExternalIndexS3UseCrt(false);
+    EXPECT_EQ(local.GetIndexProperties(true), local.GetProperties());
+}
+
 TEST(StorageTalonConfig, PropertiesFollowStorageConfig) {
     struct StageCase {
         uint32_t mask;

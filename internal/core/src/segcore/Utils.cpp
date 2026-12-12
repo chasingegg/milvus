@@ -1594,7 +1594,8 @@ PrepareLazySealedIndexSlot(LoadIndexInfo& load_index_info) {
     // Validate load parameters without inspecting the artifact or deriving its
     // reader contract. HYBRID's concrete family is resolved on first use.
     (void)PrepareSealedIndexLoadConfig(load_index_info);
-    AssertInfo(GetDefaultArrowFileSystem() != nullptr,
+    AssertInfo(GetIndexArrowFileSystem(
+                   load_index_info.is_external_collection) != nullptr,
                "arrow file system is nullptr");
     load_index_info.index_family.clear();
     load_index_info.index_value_type = DataType::NONE;
@@ -1706,7 +1707,7 @@ LoadIndexData(milvus::tracer::TraceContext& ctx,
     auto remote_chunk_manager =
         milvus::storage::RemoteChunkManagerSingleton::GetInstance()
             .GetRemoteChunkManager();
-    auto fs = milvus::segcore::GetDefaultArrowFileSystem();
+    auto fs = GetIndexArrowFileSystem(load_index_info->is_external_collection);
     AssertInfo(fs != nullptr, "arrow file system is nullptr");
     milvus::storage::FileManagerContext file_manager_context(
         field_meta, index_meta, remote_chunk_manager, fs);

@@ -85,6 +85,9 @@ InitIndexBuildReadWindow(int64_t window_bytes);
 void
 SetExternalS3UseCrt(bool use_crt);
 
+void
+SetExternalIndexS3UseCrt(bool use_crt);
+
 CStatus
 InitExternalIopsConfig(uint32_t initial_rate, uint32_t max_rate);
 

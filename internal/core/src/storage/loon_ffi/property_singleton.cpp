@@ -201,6 +201,32 @@ LoonFFIPropertiesSingleton::GetExternalS3UseCrt() const {
 }
 
 void
+LoonFFIPropertiesSingleton::SetExternalIndexS3UseCrt(bool use_crt) {
+    external_index_s3_use_crt_.store(use_crt, std::memory_order_relaxed);
+}
+
+std::shared_ptr<const milvus_storage::api::Properties>
+LoonFFIPropertiesSingleton::GetIndexProperties(
+    bool is_external_collection) const {
+    auto base = GetProperties();
+    if (!base || !is_external_collection ||
+        external_index_s3_use_crt_.load(std::memory_order_relaxed)) {
+        return base;
+    }
+    const auto type = base->find(PROPERTY_FS_STORAGE_TYPE);
+    if (type == base->end() ||
+        type->second !=
+            milvus_storage::api::PropertyVariant{std::string("remote")}) {
+        return base;
+    }
+    // Keep the primary bucket, credentials and capacity settings. FilesystemCache
+    // includes s3_use_crt in its key and reuses the SDK client across segments.
+    auto props = std::make_shared<milvus_storage::api::Properties>(*base);
+    (*props)[PROPERTY_FS_S3_USE_CRT] = false;
+    return props;
+}
+
+void
 LoonFFIPropertiesSingleton::SetExternalIopsConfig(uint32_t initial_rate,
                                                   uint32_t max_rate) {
     std::unique_lock cfg_lck(config_mutex_);

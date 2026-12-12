@@ -451,6 +451,7 @@ type commonConfig struct {
 	StorageZstdConcurrency              ParamItem `refreshable:"false"`
 	StorageReadRetryAttempts            ParamItem `refreshable:"true"`
 	ExternalTableS3UseCrt               ParamItem `refreshable:"false"`
+	ExternalTableS3IndexUseCrt          ParamItem `refreshable:"false"`
 	StorageIopsInitialRate              ParamItem `refreshable:"false"`
 	StorageIopsMaxRate                  ParamItem `refreshable:"false"`
 	StorageTalonMode                    ParamItem `refreshable:"false"`
@@ -1702,6 +1703,15 @@ Rows whose child elements are all null are always promoted to row-level null for
 		Export:       true,
 	}
 	p.ExternalTableS3UseCrt.Init(base.mgr)
+
+	p.ExternalTableS3IndexUseCrt = ParamItem{
+		Key:          "common.storage.externalTable.s3.indexUseCrt",
+		Version:      "3.0.1",
+		DefaultValue: "true",
+		Doc:          "Use AWS CRT when QueryNode loads External Table indexes from Milvus S3 storage. Set to false to use the standard S3 client. Requires a QueryNode restart.",
+		Export:       true,
+	}
+	p.ExternalTableS3IndexUseCrt.Init(base.mgr)
 
 	p.StorageIopsInitialRate = ParamItem{
 		Key:          "common.storage.iops.initialRate",

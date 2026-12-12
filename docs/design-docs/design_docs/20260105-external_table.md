@@ -524,8 +524,9 @@ support this path.
 
 ### External S3 client selection
 
-`common.storage.externalTable.s3.useCrt` selects the client used by
-milvus-storage for External Table S3-compatible origin reads:
+The two S3 client settings for External Tables are independent. Both default
+to `true` (AWS CRT). Set either one to `false` to select the standard AWS
+S3 client for that read path.
 
 ```yaml
 common:
@@ -533,18 +534,30 @@ common:
     externalTable:
       s3:
         useCrt: true
+        indexUseCrt: true
 ```
 
-The default is `true` (AWS CRT). Set it to `false` to use the standard AWS
-S3 client, and restart the affected Milvus components. Configure the same value
-on QueryNode and DataNode workers, including index-build workers.
+- `useCrt` controls reads from the external data source. Configure the same
+  value on QueryNode and DataNode workers, including index-build workers,
+  and restart those components after a change.
+- `indexUseCrt` controls QueryNode reads of External Table index artifacts
+  stored in the primary S3 bucket. Restart QueryNode after a change. In
+  Standalone mode, restart the process. Existing indexes can be reloaded
+  without rebuilding them.
 
-This is a deployment policy, independent of the primary storage client and
-whether the primary storage is local or remote. It is not persisted in the
-collection schema or replicated through WAL. `external_spec.extfs` cannot
-override it. Azure/local filesystems ignore the S3 switch. If Talon serves a
-read, its transport remains governed by the Talon settings; this switch selects
-the S3 origin client.
+Segcore identifies external collections from the segment schema. It retains
+that information for reopen and lazy index loads. For the standard S3 client,
+the index loader sets `fs.s3.use_crt=false` on a private copy of the primary
+storage properties. The bucket, credentials, index paths and connection
+settings stay unchanged. The filesystem cache keys include the client choice.
+Ordinary collections, index builds, writes and external source reads keep their
+own settings. This choice is independent of `queryNode.segcore.load.asyncReadEnabled`
+and the index store path version.
+
+These are deployment policies. Neither is persisted in the collection schema
+or replicated through WAL. `external_spec.extfs` cannot override them.
+Azure and local filesystems ignore the S3 settings. Talon continues to govern
+the transport for reads it serves.
 
 `minio.maxConnections` and `minio.crt_queue_sizes` also apply to external S3
 reads with either local or remote primary storage. They are inherited as
@@ -557,7 +570,7 @@ the external capacity defaults (100 and 125).
 These values tune the selected client's corresponding settings; forwarding
 `maxConnections` does not make it a hard concurrency limit for CRT downloads.
 
-Go external-reader calls pass the setting explicitly through the external-spec
+Go external-reader calls pass `useCrt` explicitly through the external-spec
 C ABI. Native Segcore and IndexBuilder readers use the policy initialized at
 component startup. Both stamp `extfs.<collectionID>.s3.use_crt`, which storage
 resolves into its external filesystem configuration before choosing
