@@ -133,7 +133,7 @@ func TestGroupPageReducerReplacesHotWorker(t *testing.T) {
 		groupPageForTest(t, []int64{1, 2}, []testHit{{101, 1}, {102, 0}}, -1, true),
 	}}
 	req := &internalpb.SearchRequest{Topk: 4, Nq: 1, GroupSize: 1, GroupByFieldIds: []int64{200}}
-	root := NewGroupPageReducer(req, []ReduceStream{hot, cold}, 1<<20, false)
+	root := NewGroupPageReducer(req, []ReduceStream{hot, cold}, 1<<20, reduce.GroupPageOptions{})
 	chunk, err := root.Recv()
 	require.NoError(t, err)
 	require.Equal(t, []int64{10, 2, 3, 4}, chunk.ResultData.GetIds().GetIntId().GetData())
@@ -160,7 +160,7 @@ func TestGroupPageReducerStopsOnQuantityOrExhaustion(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			a := &testGroupPages{pages: []*reduce.GroupPage{groupPageForTest(t, []int64{1, 2}, []testHit{{1, 10}, {2, 9}}, 20, tc.tail)}}
 			b := &fakeReduceStream{recv: []fakeStreamRecv{{chunk: groupPageForTest(t, tc.keys, []testHit{{3, 2}, {4, 1}}, 0, false).Chunks[0]}}}
-			root := NewGroupPageReducer(&internalpb.SearchRequest{Topk: 4, Nq: 1, GroupByFieldIds: []int64{200}}, []ReduceStream{a, b}, 1<<20, false)
+			root := NewGroupPageReducer(&internalpb.SearchRequest{Topk: 4, Nq: 1, GroupByFieldIds: []int64{200}}, []ReduceStream{a, b}, 1<<20, reduce.GroupPageOptions{})
 			chunk, err := root.Recv()
 			require.NoError(t, err)
 			require.Equal(t, tc.expected, chunk.ResultData.GetIds().GetIntId().GetData())
@@ -173,7 +173,7 @@ func TestGroupPageReducerContinuationFailure(t *testing.T) {
 	p := groupPageForTest(t, []int64{1}, []testHit{{1, 3}}, 3, true)
 	a := &testGroupPages{pages: []*reduce.GroupPage{p}}
 	b := &fakeReduceStream{}
-	root := NewGroupPageReducer(&internalpb.SearchRequest{Topk: 4, Nq: 1, GroupByFieldIds: []int64{200}}, []ReduceStream{a, b}, 1<<20, false)
+	root := NewGroupPageReducer(&internalpb.SearchRequest{Topk: 4, Nq: 1, GroupByFieldIds: []int64{200}}, []ReduceStream{a, b}, 1<<20, reduce.GroupPageOptions{})
 	chunk, err := root.Recv()
 	require.Nil(t, chunk)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
@@ -263,4 +263,96 @@ func TestGroupUpdateRetainsOnlyUnchangedQueryPrefixes(t *testing.T) {
 	}))
 	require.EqualValues(t, 2, retained)
 	require.Equal(t, []float32{7, 6}, scores)
+}
+
+func TestScoreAwareGroupPages(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		next     float32
+		more     bool
+		second   []testHit
+		expected []int64
+	}{
+		{"better groups", -3, true, []testHit{{1, -1}, {2, -2}, {3, -3}, {4, -4}}, []int64{2, 3, 4}},
+		{"tie needs PK", -10, true, []testHit{{1, -1}, {2, -2}, {3, -10}}, []int64{2, 11, 3}},
+		{"worse frontier", -11, true, nil, []int64{2, 11, 12}},
+		{"exhausted", 0, false, nil, []int64{2, 11, 12}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hot := &testGroupPages{pages: []*reduce.GroupPage{groupPageForTest(t, []int64{1, 2}, []testHit{{1, -1}, {2, -2}}, tc.next, tc.more)}}
+			if tc.second != nil {
+				hot.pages = append(hot.pages, groupPageForTest(t, []int64{1, 2, 3, 4}[:len(tc.second)], tc.second, 0, false))
+			}
+			cold := &testGroupPages{pages: []*reduce.GroupPage{groupPageForTest(t, []int64{11, 12}, []testHit{{11, -9}, {12, -10}}, -12, true)}}
+			req := &internalpb.SearchRequest{Topk: 4, Nq: 1, GroupSize: 1, GroupByFieldIds: []int64{200}, Offset: 1}
+			root := NewGroupPageReducer(req, []ReduceStream{hot, cold}, 1, reduce.GroupPageOptions{ScoreAware: true})
+			defer root.Close()
+			var ids []int64
+			for {
+				c, err := root.Recv()
+				if err == io.EOF {
+					break
+				}
+				require.NoError(t, err)
+				ids = append(ids, c.GetResultData().GetIds().GetIntId().GetData()...)
+			}
+			require.Equal(t, tc.expected, ids)
+			require.Equal(t, []int64{2}, cold.quotas)
+			if tc.second != nil {
+				require.Equal(t, []int64{2, 4}, hot.quotas)
+			} else {
+				require.Equal(t, []int64{2}, hot.quotas)
+			}
+		})
+	}
+}
+
+func TestScoreAwareGroupMemberReplacement(t *testing.T) {
+	// All four groups already have two members. The frontier can only
+	// improve an existing member, not the fourth group's leading score.
+	hot := &testGroupPages{pages: []*reduce.GroupPage{
+		groupPageForTest(t, []int64{1, 2, 1, 2}, []testHit{{1, 10}, {2, 9}, {3, 8}, {4, 7}}, 5, true),
+		groupPageForTest(t, []int64{1, 2, 1, 2, 4}, []testHit{{1, 10}, {2, 9}, {3, 8}, {4, 7}, {5, 5}}, 0, false),
+	}}
+	cold := &testGroupPages{pages: []*reduce.GroupPage{
+		groupPageForTest(t, []int64{3, 4, 3, 4}, []testHit{{6, 6.5}, {7, 6}, {8, 3}, {9, 2}}, 1, true),
+	}}
+	req := &internalpb.SearchRequest{Topk: 4, Nq: 1, GroupSize: 2, GroupByFieldIds: []int64{200}}
+	root := NewGroupPageReducer(req, []ReduceStream{hot, cold}, 1<<20, reduce.GroupPageOptions{ScoreAware: true})
+	defer root.Close()
+	c, err := root.Recv()
+	require.NoError(t, err)
+	require.Equal(t, []int64{1, 2, 3, 4, 6, 7, 5, 8}, c.GetResultData().GetIds().GetIntId().GetData())
+	require.Equal(t, []int64{2, 4}, hot.quotas)
+	require.Equal(t, []int64{2}, cold.quotas)
+}
+
+func TestScoreAwareCutoffPerQuery(t *testing.T) {
+	page := func(first, second []testHit, frontier []float32) *reduce.GroupPage {
+		chunk := newSearchChunk(2, 4, first, second)
+		field := chunk.ResultData.FieldsData[0]
+		field.FieldId = 200
+		chunk.ResultData.GroupByFieldValues = []*schemapb.FieldData{field}
+		return &reduce.GroupPage{Chunks: []*internalpb.SearchResults{chunk}, End: &viewpb.GroupByPageEnd{
+			HasMore: []bool{true, true}, NextScores: frontier,
+		}}
+	}
+	// The first query has a high cutoff. Reusing the second query's cutoff
+	// would incorrectly fetch another page from the cold worker.
+	first := []testHit{{1, 100}, {2, 99}}
+	hot := &testGroupPages{pages: []*reduce.GroupPage{
+		page(first, []testHit{{1, -1}, {2, -2}}, []float32{95, -3}),
+		page(first, []testHit{{1, -1}, {2, -2}, {3, -3}, {4, -4}}, []float32{95, -5}),
+	}}
+	cold := &testGroupPages{pages: []*reduce.GroupPage{
+		page([]testHit{{11, 98}, {12, 97}}, []testHit{{11, -9}, {12, -10}}, []float32{96, -11}),
+	}}
+	req := &internalpb.SearchRequest{Topk: 4, Nq: 2, GroupSize: 1, GroupByFieldIds: []int64{200}}
+	root := NewGroupPageReducer(req, []ReduceStream{hot, cold}, 1<<20, reduce.GroupPageOptions{ScoreAware: true})
+	defer root.Close()
+	c, err := root.Recv()
+	require.NoError(t, err)
+	require.Equal(t, []int64{1, 2, 11, 12, 1, 2, 3, 4}, c.GetResultData().GetIds().GetIntId().GetData())
+	require.Equal(t, []int64{2, 4}, hot.quotas)
+	require.Equal(t, []int64{2}, cold.quotas)
 }

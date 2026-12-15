@@ -11,6 +11,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
+	"github.com/milvus-io/milvus/internal/util/reduce"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
 	"github.com/milvus-io/milvus/internal/views/queryclient/resolver"
@@ -53,6 +54,8 @@ type LegacySearchRequest struct {
 	// AllowStreaming selects ordered reduction and the final result shape.
 	// Group cursors can still use bidirectional worker RPCs in batch mode.
 	AllowStreaming bool
+	// GroupByScoreAware is captured once by Proxy, including across retries.
+	GroupByScoreAware bool
 	// ReduceStreamChunkBytes is the server setting captured for this request.
 	ReduceStreamChunkBytes int
 	// RetryErrors retain failed workers from earlier whole-Proxy stream attempts.
@@ -309,15 +312,16 @@ func (c *legacyClient) searchWithWorkerStreams(ctx context.Context, req *LegacyS
 	vchannelStreams, shardPlans, streamPlans, err := openVchannelStreams(ctx, len(vchannels),
 		func(setupCtx context.Context, register func(context.CancelFunc), i int) ([]searchreducestream.ReduceStream, *ShardPlan, error) {
 			return c.shardClient.SearchStreams(ctx, &ShardSearchRequest{
-				TotalChannelNum: int32(len(vchannels)),
-				VChannel:        vchannels[i],
-				Req:             req.Req,
-				MVCC:            req.MVCC,
-				BarrierMVCC:     req.BarrierMVCC,
-				retryErrors:     req.RetryErrors,
-				batchGroups:     !req.AllowStreaming,
-				setupCtx:        setupCtx,
-				registerCancel:  register,
+				TotalChannelNum:   int32(len(vchannels)),
+				VChannel:          vchannels[i],
+				Req:               req.Req,
+				MVCC:              req.MVCC,
+				BarrierMVCC:       req.BarrierMVCC,
+				retryErrors:       req.RetryErrors,
+				batchGroups:       !req.AllowStreaming,
+				groupByScoreAware: req.GroupByScoreAware,
+				setupCtx:          setupCtx,
+				registerCancel:    register,
 			}, chunkBytes)
 		}, func(streams []searchreducestream.ReduceStream) {
 			for _, stream := range streams {
@@ -336,8 +340,9 @@ func (c *legacyClient) searchWithWorkerStreams(ctx context.Context, req *LegacyS
 		for i := range vchannels {
 			children[i] = vchannelStreams[i][index]
 		}
+		groupOptions := reduce.GroupPageOptions{ScoreAware: req.GroupByScoreAware}
 		if !req.AllowStreaming {
-			pager := newBatchGroupPager(ctx, request, children, false)
+			pager := newBatchGroupPager(ctx, request, children, groupOptions)
 			results, err := pager.CollectBatch()
 			if err != nil {
 				return nil, err
@@ -353,7 +358,7 @@ func (c *legacyClient) searchWithWorkerStreams(ctx context.Context, req *LegacyS
 		if req.Req.GetIsAdvanced() && (req.Req.GetGroupByFieldId() > 0 || len(req.Req.GetGroupByFieldIds()) > 0 || request.GetGroupByFieldId() > 0 || len(request.GetGroupByFieldIds()) > 0) {
 			finalStreams[index], err = searchreducestream.NewHybridGroupReduceStream(request, children, chunkBytes)
 		} else if groupedCursorRequest(req.Req) {
-			finalStreams[index] = searchreducestream.NewGroupPageReducer(request, children, chunkBytes, false)
+			finalStreams[index] = searchreducestream.NewGroupPageReducer(request, children, chunkBytes, groupOptions)
 		} else {
 			finalStreams[index], err = searchreducestream.NewReduceStream(request, children, chunkBytes)
 		}
