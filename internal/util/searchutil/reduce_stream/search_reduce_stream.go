@@ -29,7 +29,6 @@ import (
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
-	"github.com/milvus-io/milvus/pkg/v3/util/fastpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -111,37 +110,14 @@ func (b *orderedChildBuffer) pop() searchReduceUnit {
 }
 
 func (b *orderedChildBuffer) accept(chunk *internalpb.SearchResults, nq, topK int64) (*schemapb.SearchResultData, error) {
-	data, err := decodeChunk(chunk, nq, topK)
+	data, err := reduce.DecodeSearchChunk(chunk, nq, topK)
 	if err != nil {
 		return nil, err
 	}
 
-	hitCount, err := searchChunkRowCount(data)
-	if err != nil {
-		return nil, err
-	}
+	hitCount := len(data.GetScores())
 	b.bufferRows(chunk, data, hitCount)
 	return data, nil
-}
-
-func searchChunkRowCount(data *schemapb.SearchResultData) (int, error) {
-	hitCount := typeutil.GetSizeOfIDs(data.GetIds())
-	if len(data.GetScores()) != hitCount {
-		return 0, merr.WrapErrServiceInternalMsg("Search Chunk score count %d does not match hit count %d", len(data.GetScores()), hitCount)
-	}
-
-	totalTopK := int64(0)
-	for _, count := range data.GetTopks() {
-		if count < 0 {
-			return 0, merr.WrapErrServiceInternalMsg("Search Chunk contains a negative per-query hit count %d", count)
-		}
-		totalTopK += count
-	}
-	if totalTopK != int64(hitCount) {
-		return 0, merr.WrapErrServiceInternalMsg("Search Chunk Topks total %d does not match hit count %d", totalTopK, hitCount)
-	}
-
-	return hitCount, nil
 }
 
 func (b *orderedChildBuffer) bufferRows(chunk *internalpb.SearchResults, data *schemapb.SearchResultData, hitCount int) {
@@ -167,38 +143,6 @@ func (b *orderedChildBuffer) bufferRows(chunk *internalpb.SearchResults, data *s
 			rowIndex++
 		}
 	}
-}
-
-func decodeChunk(chunk *internalpb.SearchResults, nq, topK int64) (*schemapb.SearchResultData, error) {
-	if chunk.GetNumQueries() != 0 && chunk.GetNumQueries() != nq {
-		return nil, merr.WrapErrServiceInternalMsg("Search Chunk nq %d does not match request nq %d", chunk.GetNumQueries(), nq)
-	}
-	if chunk.GetTopK() != 0 && chunk.GetTopK() != topK {
-		return nil, merr.WrapErrServiceInternalMsg("Search Chunk topK %d does not match request topK %d", chunk.GetTopK(), topK)
-	}
-
-	data := chunk.GetResultData()
-	if data == nil && len(chunk.GetSlicedBlob()) > 0 {
-		data = &schemapb.SearchResultData{}
-		if err := fastpb.UnmarshalSearchResultData(chunk.GetSlicedBlob(), data); err != nil {
-			return nil, merr.WrapErrServiceInternalErr(err, "decode Search Chunk")
-		}
-	}
-	if data == nil {
-		data = &schemapb.SearchResultData{
-			NumQueries: nq,
-			TopK:       topK,
-			Topks:      make([]int64, nq),
-		}
-	}
-
-	if data.GetNumQueries() != nq {
-		return nil, merr.WrapErrServiceInternalMsg("Search Chunk data nq %d does not match request nq %d", data.GetNumQueries(), nq)
-	}
-	if data.GetTopK() != topK {
-		return nil, merr.WrapErrServiceInternalMsg("Search Chunk data topK %d does not match request topK %d", data.GetTopK(), topK)
-	}
-	return reduce.NormalizeSearchResultTopks(data, nq)
 }
 
 // SplitSearchResult splits one complete Search result into query-major Chunks.

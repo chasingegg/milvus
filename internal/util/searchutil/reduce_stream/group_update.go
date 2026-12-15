@@ -198,17 +198,11 @@ func (s *GroupUpdateEncoder) Send(ctx context.Context, result *internalpb.Search
 	if err := merr.Error(result.GetStatus()); err != nil {
 		return err
 	}
-	data, err := decodeChunk(result, result.NumQueries, result.TopK)
+	data, err := reduce.DecodeSearchChunk(result, result.NumQueries, result.TopK)
 	if err != nil {
 		return err
 	}
-	hitCount, err := searchChunkRowCount(data)
-	if err != nil {
-		return err
-	}
-	if data.ElementIndices != nil && len(data.ElementIndices.Data) != len(data.Scores) {
-		return merr.WrapErrServiceInternalMsg("unaligned group update element indices")
-	}
+	hitCount := len(data.GetScores())
 	if quota < result.TopK {
 		reduce.MarkGroupPageBoundary(end, []*internalpb.SearchResults{{ResultData: data}}, quota)
 	}

@@ -354,7 +354,7 @@ func TestSearchOnViewStreamSendsGroupByColumns(t *testing.T) {
 	streamCalls := make(chan bool, 2)
 	server := NewServer(
 		&streamTestProvider{searchTasks: &streamTestSearchTasks{tasks: []SearchSegmentTask{struct{}{}}}},
-		&streamTestScheduler{result: result, observeSearch: func(ctx context.Context) { streamCalls <- FromSearchStream(ctx) }},
+		&streamTestScheduler{result: result, observeSearch: func(ctx context.Context) { streamCalls <- groupcursor.From(ctx) != nil }},
 	)
 	client, cleanup := startSearchStreamTestServer(t, server)
 	defer cleanup()
@@ -366,6 +366,7 @@ func TestSearchOnViewStreamSendsGroupByColumns(t *testing.T) {
 	_, err := client.SearchOnView(t.Context(), request)
 	require.NoError(t, err)
 	require.False(t, <-streamCalls)
+	request.InitialGroupQuota = 1
 	stream, err := reduce.NewSearchGRPCReduceStream(context.Background(), client, request)
 	require.NoError(t, err)
 	defer stream.Close()

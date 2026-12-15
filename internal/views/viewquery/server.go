@@ -82,14 +82,6 @@ func (s *Framework) searchOnView(ctx context.Context, req *viewpb.SearchOnViewRe
 	return &viewpb.SearchOnViewResponse{LegacyResults: result}, nil
 }
 
-type searchStreamContextKey struct{}
-
-// FromSearchStream reports whether the selected-segment task belongs to a streaming RPC.
-func FromSearchStream(ctx context.Context) bool {
-	enabled, _ := ctx.Value(searchStreamContextKey{}).(bool)
-	return enabled
-}
-
 func (s *Framework) SearchOnViewStream(stream viewpb.ViewQueryService_SearchOnViewStreamServer) error {
 	if err := s.enterRPC(); err != nil {
 		return err
@@ -116,7 +108,7 @@ func (s *Framework) SearchOnViewStream(stream viewpb.ViewQueryService_SearchOnVi
 		return status.Error(codes.InvalidArgument, "SearchOnViewStream supports Plain ANN Search and Search Group By only")
 	}
 
-	ctx := context.WithValue(stream.Context(), searchStreamContextKey{}, true)
+	ctx := stream.Context()
 	var cursor *groupcursor.Cursor
 	quota := request.GetInitialGroupQuota()
 	if quota < 0 {

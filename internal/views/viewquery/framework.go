@@ -153,7 +153,9 @@ func (f *coordinator) search(ctx context.Context, req *viewpb.SearchOnViewReques
 			return nil, err
 		}
 		grouped := len(search.GetGroupByFieldIds()) != 0 || search.GetGroupByFieldId() > 0
-		if grouped && FromSearchStream(ctx) && !input.IsAdvanced && reads.Scope == querypb.DataScope_Historical {
+		// Unary workers fill K locally. A request-scoped cursor lets Proxy
+		// give the same segment iterators a smaller, expandable quota.
+		if grouped && !input.IsAdvanced && !plan.FilterOnly && !search.GetCollectSearchReadUsage() && reads.Scope == querypb.DataScope_Historical {
 			var quota int64
 			if cursor != nil {
 				quota = cursor.Initial

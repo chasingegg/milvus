@@ -183,6 +183,16 @@ func (s *workerGroupPages) Page(target int64) (*reduce.GroupPage, error) {
 	if err != nil {
 		return nil, &workNodeFailure{node: s.node, shardID: s.shardID, err: err}
 	}
+	// A short window can trigger another quota before any merge runs.
+	// Reject a failed worker response before replacing that window.
+	for _, chunk := range page.Chunks {
+		if chunk == nil {
+			return nil, merr.WrapErrServiceInternalMsg("nil group cursor chunk")
+		}
+		if err := merr.Error(chunk.GetStatus()); err != nil {
+			return nil, &workNodeFailure{node: s.node, shardID: s.shardID, err: err}
+		}
+	}
 	if s.onFirstChunk != nil && len(page.Chunks) > 0 && page.Chunks[0] != s.lastMetadata {
 		// A replacement snapshot needs the same filter-stage metadata.
 		s.lastMetadata = page.Chunks[0]
@@ -216,6 +226,7 @@ type ShardSearchRequest struct {
 	MVCC            *viewpb.QueryPlanMVCC
 	BarrierMVCC     uint64
 	Reducer         reducer.SearchResultReducer
+	batchGroups     bool // Use batch reduction on the current worker windows.
 	retryErrors     []error
 	setupCtx        context.Context          // Cancels initial shard setup if another vchannel fails.
 	registerCancel  func(context.CancelFunc) // Registers worker cancellation during initial setup only.
@@ -445,7 +456,9 @@ func (s *shardViewQueryClient) SearchStreams(
 		for index, request := range requests {
 			var reducedStream searchreducestream.ReduceStream
 			if err == nil {
-				if groupedCursorRequest(req.Req) {
+				if req.batchGroups {
+					reducedStream = newBatchGroupPager(ctx, request, children[index], true)
+				} else if groupedCursorRequest(req.Req) {
 					reducedStream = searchreducestream.NewGroupPageReducer(request, children[index], chunkBytes, true)
 				} else {
 					reducedStream, err = searchreducestream.NewShardReduceStream(request, children[index], chunkBytes)
