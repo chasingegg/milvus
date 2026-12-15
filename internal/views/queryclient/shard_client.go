@@ -220,16 +220,17 @@ func groupedCursorRequest(req *internalpb.SearchRequest) bool {
 
 // ShardSearchRequest contains the parameters for a shard-level search execution.
 type ShardSearchRequest struct {
-	TotalChannelNum int32
-	VChannel        string
-	Req             *internalpb.SearchRequest
-	MVCC            *viewpb.QueryPlanMVCC
-	BarrierMVCC     uint64
-	Reducer         reducer.SearchResultReducer
-	batchGroups     bool // Use batch reduction on the current worker windows.
-	retryErrors     []error
-	setupCtx        context.Context          // Cancels initial shard setup if another vchannel fails.
-	registerCancel  func(context.CancelFunc) // Registers worker cancellation during initial setup only.
+	TotalChannelNum   int32
+	VChannel          string
+	Req               *internalpb.SearchRequest
+	MVCC              *viewpb.QueryPlanMVCC
+	BarrierMVCC       uint64
+	Reducer           reducer.SearchResultReducer
+	groupByScoreAware bool
+	batchGroups       bool // Use batch reduction on the current worker windows.
+	retryErrors       []error
+	setupCtx          context.Context          // Cancels initial shard setup if another vchannel fails.
+	registerCancel    func(context.CancelFunc) // Registers worker cancellation during initial setup only.
 }
 
 // ShardQueryRequest contains the parameters for a shard-level query (retrieve) execution.
@@ -456,10 +457,11 @@ func (s *shardViewQueryClient) SearchStreams(
 		for index, request := range requests {
 			var reducedStream searchreducestream.ReduceStream
 			if err == nil {
+				groupOptions := reduce.GroupPageOptions{Shard: true, ScoreAware: req.groupByScoreAware}
 				if req.batchGroups {
-					reducedStream = newBatchGroupPager(ctx, request, children[index], true)
+					reducedStream = newBatchGroupPager(ctx, request, children[index], groupOptions)
 				} else if groupedCursorRequest(req.Req) {
-					reducedStream = searchreducestream.NewGroupPageReducer(request, children[index], chunkBytes, true)
+					reducedStream = searchreducestream.NewGroupPageReducer(request, children[index], chunkBytes, groupOptions)
 				} else {
 					reducedStream, err = searchreducestream.NewShardReduceStream(request, children[index], chunkBytes)
 				}

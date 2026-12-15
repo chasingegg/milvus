@@ -40,12 +40,12 @@ func (s *snapshotReader) Interrupt() (*internalpb.SearchResults, error) {
 }
 
 // NewGroupPageReducer applies the ordered stream reducer to each complete window.
-func NewGroupPageReducer(req *internalpb.SearchRequest, children []ReduceStream, chunkBytes int, shard bool) ReduceStream {
+func NewGroupPageReducer(req *internalpb.SearchRequest, children []ReduceStream, chunkBytes int, options reduce.GroupPageOptions) ReduceStream {
 	newStream := NewReduceStream
-	if shard {
+	if options.Shard {
 		newStream = NewShardReduceStream
 	}
-	return reduce.NewGroupPager(req, children, shard, func(target int64, pages []*reduce.GroupPage) (*reduce.GroupPage, error) {
+	return reduce.NewGroupPager(req, children, options, func(target int64, pages []*reduce.GroupPage) (*reduce.GroupPage, error) {
 		readers := make([]ReduceStream, len(pages))
 		for i, page := range pages {
 			readers[i] = &snapshotReader{page.Chunks}

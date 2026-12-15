@@ -39,12 +39,19 @@ type groupChild struct {
 	quota  int64
 }
 
+// GroupPageOptions applies to one level of the request's quota scheduler.
+// The zero value keeps the quantity-first stopping rule.
+type GroupPageOptions struct {
+	Shard      bool
+	ScoreAware bool
+}
+
 // GroupPager coordinates cumulative group quotas independently of the reducer.
 // A merge sees one complete, immutable candidate window per child.
 type GroupPager struct {
 	request    *internalpb.SearchRequest
 	children   []groupChild
-	shard      bool
+	options    GroupPageOptions
 	mergePages GroupPageMerge
 	output     []*internalpb.SearchResults
 	draining   bool
@@ -56,8 +63,8 @@ type GroupPager struct {
 // GroupPageMerge reduces the visible windows to at most target groups per query.
 type GroupPageMerge func(target int64, pages []*GroupPage) (*GroupPage, error)
 
-func NewGroupPager(req *internalpb.SearchRequest, children []ReduceStream[*internalpb.SearchResults], shard bool, merge GroupPageMerge) *GroupPager {
-	s := &GroupPager{request: req, shard: shard, mergePages: merge, children: make([]groupChild, len(children))}
+func NewGroupPager(req *internalpb.SearchRequest, children []ReduceStream[*internalpb.SearchResults], options GroupPageOptions, merge GroupPageMerge) *GroupPager {
+	s := &GroupPager{request: req, options: options, mergePages: merge, children: make([]groupChild, len(children))}
 	for i, child := range children {
 		s.children[i].stream = child
 	}
@@ -205,7 +212,7 @@ func (s *GroupPager) advance(target int64, collect bool) (*GroupPage, error) {
 	quotas := make([]int64, len(s.children))
 	// Let the global reducer see every shard's initial frontier before any
 	// vchannel spends another round filling its share.
-	firstShardPage := s.shard && target < s.request.GetTopk() && len(s.children) > 0 && s.children[0].page == nil
+	firstShardPage := s.options.Shard && target < s.request.GetTopk() && len(s.children) > 0 && s.children[0].page == nil
 	for i, c := range s.children {
 		if c.page == nil {
 			quotas[i] = share
@@ -240,8 +247,17 @@ func (s *GroupPager) advance(target int64, collect bool) (*GroupPage, error) {
 		if !firstShardPage && expandable {
 			n, known = s.integerGroupCount(target)
 		}
-		if collect && known && n >= target && s.request.GetGroupSize() <= 1 {
+		if collect && !s.options.ScoreAware && known && n >= target && s.request.GetGroupSize() <= 1 {
 			return nil, nil
+		}
+		// A full window may still need a higher-scoring group or a better
+		// member of a selected group. Only reduced rows establish the cutoff.
+		var cutoffs []float32
+		if s.options.ScoreAware && expandable && !firstShardPage {
+			cutoffs = make([]float32, nq)
+			for q := range cutoffs {
+				cutoffs[q] = math.MaxFloat32
+			}
 		}
 		if !known || n >= target {
 			var err error
@@ -250,26 +266,49 @@ func (s *GroupPager) advance(target int64, collect bool) (*GroupPage, error) {
 				return nil, err
 			}
 			for _, chunk := range out.Chunks {
-				for q, n := range chunk.GetResultData().GetTopks() {
+				data := chunk.GetResultData()
+				var offset int64
+				for q, n := range data.GetTopks() {
 					counts[q] += n
+					if cutoffs != nil && n > 0 {
+						// Both reducers use higher-is-better scores here, including
+						// negated L2. A query may span several response chunks.
+						cutoffs[q] = min(cutoffs[q], slices.Min(data.Scores[offset:offset+n]))
+					}
+					offset += n
 				}
 			}
 		}
 		clear(quotas)
 		need := make([]bool, len(quotas))
 		rowTarget := target
-		if !s.shard && !collect {
+		if !s.options.Shard && !collect {
 			rowTarget = max(0, target-s.request.GetOffset())
 		}
 		size := max(int64(1), s.request.GetGroupSize())
 		for q := 0; q < nq; q++ {
 			best := end.NextScores[q]
-			if firstShardPage || !end.HasMore[q] || counts[q] >= rowTarget*size {
+			if firstShardPage || !end.HasMore[q] {
 				continue
 			}
+			full := counts[q] >= rowTarget*size
+			if full && (cutoffs == nil || best < cutoffs[q]) {
+				continue
+			}
+			// Keep the normal rank lookahead for competing sources. Resolve
+			// the best frontier first and recheck weaker peers after merging.
 			threshold := s.ranks(q, best) + share*size
 			for i, c := range s.children {
-				if e := c.page.End; e != nil && e.HasMore[q] && c.quota < s.request.GetTopk() && (e.NextScores[q] == best || s.ranks(q, e.NextScores[q]) < threshold) {
+				e := c.page.End
+				if e == nil || !e.HasMore[q] || c.quota >= s.request.GetTopk() {
+					continue
+				}
+				score := e.NextScores[q]
+				// A frontier has no tie-breaking PK. Read equal scores too.
+				if full && score < cutoffs[q] {
+					continue
+				}
+				if score == best || s.ranks(q, score) < threshold {
 					need[i] = true
 				}
 			}
@@ -292,7 +331,7 @@ func (s *GroupPager) advance(target int64, collect bool) (*GroupPage, error) {
 				}
 			}
 			out.End = end
-			if s.shard && target < s.request.GetTopk() {
+			if s.options.Shard && target < s.request.GetTopk() {
 				MarkGroupPageBoundary(end, out.Chunks, target)
 			}
 			return out, nil

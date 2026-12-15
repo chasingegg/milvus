@@ -29,8 +29,8 @@ import (
 // The worker protocol is shared with streaming reduction. Batch mode merges
 // complete windows with the ordinary shard reducer and leaves the final group
 // offset, distance restoration and ordering to the Proxy batch pipeline.
-func newBatchGroupPager(ctx context.Context, req *internalpb.SearchRequest, children []reduce.ReduceStream[*internalpb.SearchResults], shard bool) *reduce.GroupPager {
-	return reduce.NewGroupPager(req, children, shard, func(target int64, pages []*reduce.GroupPage) (*reduce.GroupPage, error) {
+func newBatchGroupPager(ctx context.Context, req *internalpb.SearchRequest, children []reduce.ReduceStream[*internalpb.SearchResults], options reduce.GroupPageOptions) *reduce.GroupPager {
+	return reduce.NewGroupPager(req, children, options, func(target int64, pages []*reduce.GroupPage) (*reduce.GroupPage, error) {
 		var inputs []*internalpb.SearchResults
 		var rows []*schemapb.SearchResultData
 		var metadataCount int64

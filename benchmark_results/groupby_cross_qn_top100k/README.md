@@ -8,6 +8,31 @@
 
 [The design and measurements](../../docs/design-docs/design_docs/20261210-qn-groupby-iteration.md) describe the two modes, query placement and recall definition.
 
+## Score-aware Top100K comparison
+
+[runs-score-aware.csv](runs-score-aware.csv) has 300 timed requests. Each layout has six held-out query rows (137, 298, 266, 763, 740, 857), five modes and five repeats. Each query and mode had one unmeasured warm-up per layout. Only one request was in flight. Rotating the five modes by one position per repeat puts each mode in each position once per vector. Use the median and linearly interpolated 95th percentile of the 30 request times per layout and mode. Repeats measure timing variability on six queries.
+
+| Mode | Reducer | Stop rule |
+| --- | --- | --- |
+| `quantity`, `score` | #1 batch | Quantity first, score aware respectively |
+| `quantity_on`, `score_on` | #1 ordered stream | Quantity first, score aware respectively |
+| `pr7` | [#7 at 59795aa35b](https://github.com/jamesgao-jpg/milvus/pull/7) on 3.0 | Ordered stream with pull credits and segment iterator batch size 1,024 |
+
+### Data layout
+
+Both builds read identical sealed IVF_FLAT indexes with one list and one probe. The real vectors are the first 500,000 rows of the 768-dimensional fbin corpus identified below. Keys and placement are synthetic. We used NQ 1, group size 1 and offset 0. For every query, compute all float32 squared L2 distances with the same NumPy reduction as `prepare()` in [reproduce.py](reproduce.py). Pick the best ID per key, sort by distance then key and retain 100,000.
+
+- `hot` uses `prepare()` unchanged, with key `row_id // 4`. The union of winning IDs is randomly split across QNs 0 and 1. All other IDs go to the other six QNs. Keys can overlap across workers.
+- `gap` uses key `row_id // 2`. Rank the 250,000 keys by descending number of appearances in the six ground truth sets, breaking ties by ascending key. Use a fresh `numpy.random.default_rng(20261210)` to permute the first 168,000 keys and divide them equally between QNs 0 and 1. Permute and split the remaining keys across six QNs with `array_split`. For each QN in order, concatenate its even IDs and odd IDs, permute, then bisect into segments. Both rows of each key belong to a single QN. The initial eight quotas of 12,500 therefore fill K without any refill. The two hot QNs own 86.946% to 99.196% of winning rows, averaging 94.016%.
+
+### Measurement boundaries
+
+Eight worker processes each served two segments. Even and odd workers belong to different vchannels. Each worker used two pinned CPU cores, two Go threads and one OpenMP thread. Proxy and each separate delegator used four Go threads. Both builds used GCC 12 release segcore, Go test flags `-tags dynamic,test -gcflags='all=-N -l'`, a 262,144-byte chunk budget and loopback gRPC on the same ARM64 host. We reused local dependency builds with build-only adaptations for unrelated JSON metadata, text, Azure and cache configuration APIs. A test overlay adapted a stale #7 delegator unit-test call signature. No benchmark adaptation changed vector indexing, group selection, scoring or the RPC data path.
+
+The timer covers dispatch from Proxy through final reduction and ID/key extraction. Routing, collection metadata and worker assignments are fixture supplied. The benchmark omits the SDK, service discovery, index loading, verification and disk writes for the returned IDs. #1 enters `SearchTask.executeByQueryView` and includes final batch reduction when applicable. #7 uses `openSearchStream`, two delegator processes running `reduceSearchStreams`, `QueryNode.SearchSegmentsStream` and Proxy's `consumeSearchResultStream`. We verified native segment iteration was enabled on each #7 worker. These are cross-branch execution-path measurements. Architecture and reducer costs are included.
+
+`payload_bytes` sums both directions of all server-side gRPC protobuf payloads before compression and framing. It equals `worker_bytes` plus `delegator_proxy_bytes`. The second hop applies only to #7. `request_bytes` is already included. Quota refill columns count additional group quotas sent to QNs 0 and 1 and QNs 2 through 7 respectively. They are blank for #7, which uses credits. Recall equals the number of matching distinct keys or winning IDs divided by 100,000. Every ID was checked against its returned key. The digest covers the ascending returned IDs as little-endian int64 values. It compares membership independently of ordering.
+
 ## Batch and streaming reduction
 
 [runs-batch-iterator.csv](runs-batch-iterator.csv) contains the four-way comparison of `eb7e824ea4` and the decoupled cursor implementation. The suffix in `baseline_off`, `new_off`, `baseline_on` and `new_on` is the value of `proxy.queryView.enableReduceStream`. Each combination has 48 observations. Pair rows by `query_row` and `repeat`. Worker arrays use QN order 0 through 7, separated by pipes. Payload is the sum of request and response protobuf bytes. The 24 warm-ups are excluded.

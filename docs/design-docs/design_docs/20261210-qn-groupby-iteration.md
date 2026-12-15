@@ -55,7 +55,16 @@ The opening request advertises `accept_group_updates`. On that RPC a worker repr
 
 Quota and transport flow control are independent. The quota grants the first frame. Each further frame consumes one explicit credit on the same RPC. The worker can prepare one outgoing frame while the consumer processes the preceding frame. On segment continuation, the native reader overlaps grouping the current block of raw ANN candidates with one queued pull of up to 1,024 candidates. It schedules a pull at half a block only when the outstanding group deficit and the strict phase-one budget justify all those candidates. The consumer joins an outstanding pull before its iterator or read context is released.
 
-The root emits its final result once the visible, reduced rows fill the requested window for every query, or all eligible sources reach K or exhaustion. A frontier only guides scheduling. A filled result can still omit a better group or a better member of the same group, including with ordered FLAT results when the first pages already contain enough distinct groups.
+### Stopping policy
+
+Proxy captures the refreshable `proxy.queryView.groupByScoreAware` flag when it starts the search and keeps that value for all vchannels and retry attempts. The setting is independent of `proxy.queryView.enableReduceStream`. It changes the Proxy and shard decisions without changing the worker protocol or the SDK.
+
+- **Quantity first** (default, `false`). Stop once every query fills its window or all eligible sources reach K or exhaustion. The frontier ranks sources only while a query is short. Even an ordered index can miss better groups if the first windows contain enough distinct keys.
+- **Score aware** (`true`). Use the same refill policy while short. Once full, reduce the visible candidates and record the weakest selected member score separately for each query across all output chunks. Scores are higher-is-better at this stage, including negated L2. A worker or shard with a frontier at least as good as that cutoff can still contribute. Read the most competitive sources, then recompute the cutoff. Equal scores stay eligible because a frontier has no primary key to break ties. The single integer key count alone cannot prove that a window is final.
+
+For example, two QNs return distinct groups with scores [10, 9] and [2, 1] for K = 4. Quantity first returns all four. If the first QN reports 8 as its next score and the second reports 0, score aware reopens demand on the first QN alone. With two further groups scoring 8 and 7, the result becomes [10, 9, 8, 7].
+
+The quota still caps each child at K. Buffered rows can cause conservative extra reads. An approximate ANN iterator's next score offers no bound on all later scores, so this policy cannot guarantee exact recall. For groups with multiple members the weakest selected member may be worse than the last group leader. This can increase work even when the set of winning groups is stable.
 
 ## Compatibility and lifetime
 
@@ -65,7 +74,32 @@ The root emits its final result once the visible, reduced rows fill the requeste
 - The stream owns the view pin, native results and search plan. Exhaustion, early close, cancellation, invalid continuation and worker failures unwind these resources. Continuations stay on the same RPC. The existing shard/whole-attempt retry boundaries determine when Proxy can discard a failed snapshot and restart.
 - The local group quota is independent of the K in the response metadata and of the gRPC chunk size. Group sizes above one, strict grouping, composite keys, exhausted/empty segments and NQ batches use the ordinary decoding and reduction contracts.
 
-## Top100K with batch and streaming reduction
+## Top100K stopping policy comparison
+
+Every measured request returned 100,000 distinct groups. **Filling K early can cost recall.** With disjoint keys, the first 12,500 groups from each worker filled K immediately. Quantity first recovered 30.98383% of the true groups. Score aware raised each hot QN’s quota from 12,500 to 84,375 in one refill, bringing group and winning-ID recall to 99.99983%. The other six QNs received no refill.
+
+| Layout | Policy | Reduce stream | P50 ms | P95 ms | Worker MB | Delegator to Proxy hop MB | Total MB | Group and ID recall |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| All winners on two QNs | #1 quantity first | off | 455.7 | 468.5 | 2.429 | 0.000 | 2.429 | 100.00000% |
+| All winners on two QNs | #1 score aware | off | 538.6 | 562.8 | 2.429 | 0.000 | 2.429 | 100.00000% |
+| All winners on two QNs | #1 quantity first | on | 966.2 | 982.7 | 2.429 | 0.000 | 2.429 | 100.00000% |
+| All winners on two QNs | #1 score aware | on | 964.7 | 975.8 | 2.429 | 0.000 | 2.429 | 100.00000% |
+| All winners on two QNs | #7 | on | 591.5 | 602.9 | 2.742 | 1.558 | 4.301 | 100.00000% |
+| Disjoint keys | #1 quantity first | off | 164.4 | 177.6 | 1.022 | 0.000 | 1.022 | 30.98383% |
+| Disjoint keys | #1 score aware | off | 636.3 | 671.2 | 2.437 | 0.000 | 2.437 | 99.99983% |
+| Disjoint keys | #1 quantity first | on | 454.7 | 467.5 | 1.022 | 0.000 | 1.022 | 30.98383% |
+| Disjoint keys | #1 score aware | on | 1152.3 | 1174.0 | 2.437 | 0.000 | 2.437 | 99.99983% |
+| Disjoint keys | #7 | on | 672.6 | 692.1 | 2.565 | 1.567 | 4.132 | 99.99983% |
+
+- **All winners on two QNs** uses overlapping keys across workers. Both #1 policies needed two total refills and reached the same recall. In batch mode score aware runs an extra reduction to check the score cutoff where quantity first can stop after counting integer keys.
+- **Disjoint keys** places 94.016% of winning rows on the two hot QNs on average. Against [jamesgao-jpg/milvus#7](https://github.com/jamesgao-jpg/milvus/pull/7) at `59795aa35b`, #1 score aware had 5.4% lower P50 with batch reduction and 71.3% higher P50 with streaming reduction. The mean total payload was 41.0% lower. The worker hop alone used 5.0% fewer bytes. #7 has a second hop between two delegators and Proxy.
+- Score aware and #7 returned identical winning-ID sets for every query and repeat. In the disjoint layout both missed one oracle winner on query row 763. The final position contained ID 210041 instead of 234080. Their squared L2 distances differ by about 1.48 × 10⁻⁸ in float64. Two float32 accumulation orders reverse their ranking. The reported recall counts this as a miss.
+
+These are single-host execution-path measurements with fixed routing, real vectors, synthetic keys and placement, loaded IVF_FLAT indexes, NQ 1 and group size 1. There were 30 timed requests per row across six queries. MB is mean bidirectional protobuf payload per search, excluding framing and compression. #1 uses QueryView on master and #7 uses the 3.0 delegator path with stream credits and 1,024-hit segment pulls. The benchmark includes final reduction and excludes SDK transport and service discovery. The results describe these layouts and builds, without an exactness guarantee for approximate indexes.
+
+[Method, topology and build notes](../../../benchmark_results/groupby_cross_qn_top100k/README.md#score-aware-top100k-comparison) and [300 per-request records](../../../benchmark_results/groupby_cross_qn_top100k/runs-score-aware.csv).
+
+## Previous Top100K comparison with batch and streaming reduction
 
 This comparison uses the previous PR head `eb7e824ea4` as the baseline. With `proxy.queryView.enableReduceStream=false`, group iteration reduced P50 by **12.54%**, P95 by **12.68%**, and average bidirectional protobuf bytes by **37.78%**. It was faster on all 48 paired requests. With streaming reduction enabled, P50 changed by −0.40% and P95 by −1.07%. The small streaming differences do not establish a speedup.
 
