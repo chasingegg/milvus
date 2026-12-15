@@ -310,9 +310,12 @@ func TestLegacyClientGroupedSearchStreamingSwitch(t *testing.T) {
 			})
 			require.NoError(t, err)
 			if !enabled {
-				require.Zero(t, streamCalls)
+				require.Equal(t, 1, streamCalls)
 				require.Nil(t, result.Stream)
 				require.Len(t, result.Results, 1)
+				data := result.Results[0].GetResultData()
+				require.Equal(t, []int64{1, 2, 3}, data.GetIds().GetIntId().GetData())
+				require.Equal(t, []int64{10, 20, 10}, data.GetGroupByFieldValues()[0].GetScalars().GetLongData().GetData())
 				return
 			}
 			require.Equal(t, 1, streamCalls)

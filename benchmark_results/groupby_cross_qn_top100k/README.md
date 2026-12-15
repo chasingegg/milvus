@@ -8,7 +8,13 @@
 
 [The design and measurements](../../docs/design-docs/design_docs/20261210-qn-groupby-iteration.md) describe the two modes, query placement and recall definition.
 
-## Reproduction
+## Batch and streaming reduction
+
+[runs-batch-iterator.csv](runs-batch-iterator.csv) contains the four-way comparison of `eb7e824ea4` and the decoupled cursor implementation. The suffix in `baseline_off`, `new_off`, `baseline_on` and `new_on` is the value of `proxy.queryView.enableReduceStream`. Each combination has 48 observations. Pair rows by `query_row` and `repeat`. Worker arrays use QN order 0 through 7, separated by pipes. Payload is the sum of request and response protobuf bytes. The 24 warm-ups are excluded.
+
+This run uses the same corpus, oracle and two-hot-QN placement as `prepare()` in `reproduce.py`. Each segment has a loaded IVF_FLAT index with a single probed list. Two builds used the same GCC 12 release segcore. Each build had a separate set of eight workers and a Proxy test process. Workers used two CPU cores each and one OpenMP thread. Proxy used four Go threads and a 262,144-byte chunk budget. Only one search ran at a time. Each vector visited the four configurations in a balanced Latin square twice. The timer includes `SearchTask.executeByQueryView`, final batch reduction where applicable and extraction of IDs and group keys.
+
+## Reproduction of the FLAT comparisons
 
 Use a built Linux Milvus checkout with segcore, the Go toolchain, NumPy, and the MinIO configuration used by the sealed-segment Go tests. The driver creates an isolated working directory and writes the individual results, exact-hit comparisons, worker logs and test binaries there.
 

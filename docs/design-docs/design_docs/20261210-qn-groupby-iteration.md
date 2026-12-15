@@ -1,6 +1,6 @@
 # Group-by candidate iteration across QueryNodes
 
-On a streaming QueryView search, a QueryNode may own several sealed segments.
+On a grouped QueryView search, a QueryNode may own several sealed segments.
 Previously each segment searched for K distinct groups before the node could
 merge any results. When the nearest rows come from one segment, the other
 segments can spend most of their search reading groups the node discards.
@@ -38,7 +38,16 @@ prioritizes filling the result and can change recall relative to eager search.
 
 ## Distributed reduction
 
-The existing `proxy.queryView.enableReduceStream` setting enables the path for ordinary grouped ANN searches. The SDK sends one search request. Proxy opens one bidirectional stream per work-node selection and shares the requested K across vchannels and workers. Each eligible QN divides its initial quota among the selected segments. The worker keeps its original plan, MVCC view, pinned segments and native ANN state until its RPC ends. The read scheduler releases the initial task slot while the worker waits for demand.
+For ordinary grouped ANN with K greater than one, the SDK sends one search request. Proxy opens one bidirectional stream per work-node selection and shares the requested K across vchannels and workers. Each eligible QN divides its initial quota among the selected segments. The worker keeps its original plan, MVCC view, pinned segments and native ANN state until its RPC ends. The read scheduler releases the initial task slot while the worker waits for demand.
+
+The Proxy captures `proxy.queryView.enableReduceStream` once per request. The shared `reduce.GroupPager` chooses how many groups to request next. Both reduction modes use the same worker cursor RPC, frame credits and incremental updates.
+
+| Setting | Shard result | Proxy final reduction |
+| --- | --- | --- |
+| `false` | The batch group reducer merges the current worker windows into one result per vchannel. | The pager returns the winning shard results through `LegacySearchResult.Results`. The Proxy batch pipeline applies the final offset, distance correction and ordering. |
+| `true` | The ordered reducer merges the same worker windows. | The ordered root reducer emits final chunks to Proxy. |
+
+In batch mode the pager can count a single integer group key directly when NQ and group size are one. Other group shapes use the batch reducer to measure whether the window is full. The requested K includes the offset throughout scheduling. A shard retry may replace its plan before publishing its first window. A retryable error on a later refill discards all windows and restarts the request within its retry budget. Only the winning attempt contributes MVCC and costs.
 
 Each shard forwards its first window even when locally short, so Proxy sees every shard's frontier before expanding any one shard. The ordinary reducer applies the group, PK, offset and member rules. When a query is short, Proxy ranks the children's frontier scores against the visible results and can expand close frontiers together. The next group quota grows by at least half the previous quota or to the active children's share plus half an initial share, capped at K.
 
@@ -50,10 +59,30 @@ The root emits its final result once the visible, reduced rows fill the requeste
 
 ## Compatibility and lifetime
 
-- A worker without cursor support sends its complete result and EOF. A QN receiving a request without an initial group quota uses its ordinary streaming response. A worker implementing the earlier group cursor can send replacement snapshots. A client omitting the update capability receives that earlier format. Every retry opens a fresh reference base.
+- A worker without cursor support sends its complete result and EOF. Without an initial group quota a QN fills K locally. Eligible sealed segments can iterate on unary RPCs as well. A worker implementing the earlier group cursor can send replacement snapshots. A client omitting the update capability receives that earlier format. Every retry opens a fresh reference base.
+- Search read-usage collection keeps the metered unary path. A single-group batch request also uses unary RPCs. Cursor requests use the stream transport's replica routing and do not use the unary path's adaptive selection or hedging. Plain ANN and Hybrid routing are unchanged.
 - QN-local score boosting and L0/L1 function chains consume the full candidate set before reranking. Those workers and searches with staged local refinement provide a terminal snapshot. Hybrid sub-search fusion keeps its existing candidate collection. StreamingNodes can contribute terminal snapshots.
 - The stream owns the view pin, native results and search plan. Exhaustion, early close, cancellation, invalid continuation and worker failures unwind these resources. Continuations stay on the same RPC. The existing shard/whole-attempt retry boundaries determine when Proxy can discard a failed snapshot and restart.
 - The local group quota is independent of the K in the response metadata and of the gRPC chunk size. Group sizes above one, strict grouping, composite keys, exhausted/empty segments and NQ batches use the ordinary decoding and reduction contracts.
+
+## Top100K with batch and streaming reduction
+
+This comparison uses the previous PR head `eb7e824ea4` as the baseline. With `proxy.queryView.enableReduceStream=false`, group iteration reduced P50 by **12.54%**, P95 by **12.68%**, and average bidirectional protobuf bytes by **37.78%**. It was faster on all 48 paired requests. With streaming reduction enabled, P50 changed by −0.40% and P95 by −1.07%. The small streaming differences do not establish a speedup.
+
+| Revision | Reduce Stream | P50 (ms) | P95 (ms) | Mean payload (MB) | Minimum distinct groups | Group recall | Winning ID recall |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Previous PR | Off | 514.7 | 536.0 | 3.903 | 100,000 | 100% | 100% |
+| Updated PR | Off | 450.2 | 468.0 | 2.429 | 100,000 | 100% | 100% |
+| Previous PR | On | 962.0 | 986.3 | 2.429 | 100,000 | 100% | 100% |
+| Updated PR | On | 958.1 | 975.7 | 2.429 | 100,000 | 100% | 100% |
+
+The test used the first 500,000 real 768-dimensional vectors, group key `floor(row_id / 4)`, NQ 1, group size 1 and six held-out queries. We recomputed exhaustive L2 winners and placed them on QNs 0 and 1 in separate vchannels. Eight QN worker processes each loaded two sealed IVF_FLAT segments with `nlist=nprobe=1`. With cursors, all eight started at 12,500 groups. Only QNs 0 and 1 received another quota, once each to 84,375. Both reduction modes reused 25,000 rows and transferred the same mean payload on the updated PR. The batch and ordered reducers still had different costs.
+
+Each query and configuration had one warm-up and eight measured runs in balanced order. All 192 measured requests matched the exhaustive group and winning ID sets. For each query the four configurations returned identical IDs in identical order. The stopping rule prioritizes filling the requested window. Other distributions or approximate indexes can change recall.
+
+The timer covers Proxy QueryView dispatch through final reduction and ID/key extraction. It excludes SDK traffic, service discovery and result verification. Workers use the production SQ scheduler and segcore on an ARM64 host, with fixture-supplied routing and loopback gRPC. Go tests disable optimization and inlining. Payload sums both directions before transport framing or compression, in decimal MB. [Per-request timing, recall and worker counters](../../../benchmark_results/groupby_cross_qn_top100k/runs-batch-iterator.csv)
+
+In a separate 12-request CPU profile per mode, Proxy accumulated 17.29 CPU seconds with streaming reduction and 5.19 with batch reduction. The ordered reducer's `produceNextUnit` accounted for 8.88 cumulative CPU seconds (51% of the streaming profile). Both modes used the same worker quotas. These profiles are diagnostic and excluded from the latency sample.
 
 ## Sealed FLAT measurements
 

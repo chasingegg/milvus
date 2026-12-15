@@ -87,30 +87,23 @@ func (c *legacySearchCollector) Reduce(ctx context.Context, req *internalpb.Sear
 				return nil, err
 			}
 		}
-		result.FeatureBits |= executionSummaryFeatureBits(plan.ExecutionSummary)
-		result.ChannelsMvcc = map[string]uint64{plan.ShardID.VChannel: max(plan.Mvcc.GetGrowingTimetick(), plan.Mvcc.GetTransformingTimetick())}
+		applyLegacySearchPlan(result, plan)
 		results = append(results, result)
 	}
 	return results, nil
+}
+
+func applyLegacySearchPlan(result *internalpb.SearchResults, plan ShardPlan) {
+	result.FeatureBits |= executionSummaryFeatureBits(plan.ExecutionSummary)
+	result.ChannelsMvcc = map[string]uint64{plan.ShardID.VChannel: max(plan.Mvcc.GetGrowingTimetick(), plan.Mvcc.GetTransformingTimetick())}
 }
 
 func reduceLegacyShardSearch(ctx context.Context, req *internalpb.SearchRequest, inputs []*internalpb.SearchResults) (*internalpb.SearchResults, error) {
 	if len(inputs) == 1 {
 		return inputs[0], nil
 	}
-	costs := make([]*internalpb.CostAggregation, 0, len(inputs))
-	var scannedRemote, scannedTotal int64
-	var featureBits uint64
-	var topkReduce, recallEvaluation bool
-	for _, input := range inputs {
-		costs = append(costs, input.GetCostAggregation())
-		scannedRemote += input.GetScannedRemoteBytes()
-		scannedTotal += input.GetScannedTotalBytes()
-		featureBits |= input.GetFeatureBits()
-		topkReduce = topkReduce || input.GetIsTopkReduce()
-		recallEvaluation = recallEvaluation || input.GetIsRecallEvaluation()
-	}
-	cost := mergeLegacyCosts(costs)
+	// The legacy reducer may reuse and mutate an input. Capture costs first.
+	applyCosts := legacySearchCosts(inputs)
 	info := reduce.NewReduceSearchResultInfo(req.GetNq(), req.GetTopk()).WithMetricType(req.GetMetricType()).WithGroupSize(req.GetGroupSize()).WithGroupByFieldIdsFromProto(req.GetGroupByFieldId(), req.GetGroupByFieldIds())
 	var result *internalpb.SearchResults
 	var err error
@@ -142,13 +135,32 @@ func reduceLegacyShardSearch(ctx context.Context, req *internalpb.SearchRequest,
 	if err != nil {
 		return nil, err
 	}
-	// Preserve accounting even for empty worker results discarded by reducers.
-	result.ScannedRemoteBytes, result.ScannedTotalBytes = scannedRemote, scannedTotal
-	result.FeatureBits |= featureBits
-	result.IsTopkReduce, result.IsRecallEvaluation = topkReduce, recallEvaluation
-	result.CostAggregation = cost
-	result.Status = merr.Success()
+	applyCosts(result)
 	return result, nil
+}
+
+func legacySearchCosts(inputs []*internalpb.SearchResults) func(*internalpb.SearchResults) {
+	costs := make([]*internalpb.CostAggregation, 0, len(inputs))
+	var scannedRemote, scannedTotal int64
+	var featureBits uint64
+	var topkReduce, recallEvaluation bool
+	for _, input := range inputs {
+		costs = append(costs, input.GetCostAggregation())
+		scannedRemote += input.GetScannedRemoteBytes()
+		scannedTotal += input.GetScannedTotalBytes()
+		featureBits |= input.GetFeatureBits()
+		topkReduce = topkReduce || input.GetIsTopkReduce()
+		recallEvaluation = recallEvaluation || input.GetIsRecallEvaluation()
+	}
+	cost := mergeLegacyCosts(costs)
+	// Preserve accounting even for empty worker results discarded by reducers.
+	return func(result *internalpb.SearchResults) {
+		result.ScannedRemoteBytes, result.ScannedTotalBytes = scannedRemote, scannedTotal
+		result.FeatureBits |= featureBits
+		result.IsTopkReduce, result.IsRecallEvaluation = topkReduce, recallEvaluation
+		result.CostAggregation = cost
+		result.Status = merr.Success()
+	}
 }
 
 func mergeLegacyCosts(costs []*internalpb.CostAggregation) *internalpb.CostAggregation {

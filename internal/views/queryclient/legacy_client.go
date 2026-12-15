@@ -2,6 +2,7 @@ package queryclient
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"time"
 
@@ -49,7 +50,8 @@ type LegacySearchRequest struct {
 	// BarrierMVCC fixes a scalar snapshot and actively establishes WAL coverage.
 	// Mutually exclusive with MVCC. Zero preserves ordinary consistency sampling.
 	BarrierMVCC uint64
-	// AllowStreaming is resolved by Proxy from server configuration.
+	// AllowStreaming selects ordered reduction and the final result shape.
+	// Group cursors can still use bidirectional worker RPCs in batch mode.
 	AllowStreaming bool
 	// ReduceStreamChunkBytes is the server setting captured for this request.
 	ReduceStreamChunkBytes int
@@ -186,8 +188,20 @@ func (c *legacyClient) MaxRetries() int {
 func (c *legacyClient) Search(ctx context.Context, req *LegacySearchRequest) (result *LegacySearchResult, err error) {
 	defer func() { err = ToMilvusError(err) }()
 	if req.AllowStreaming {
-		c.shardClient.selection.maybeCleanup(time.Now())
-		return c.searchStream(ctx, req, req.ReduceStreamChunkBytes)
+		return c.searchWithWorkerStreams(ctx, req, req.ReduceStreamChunkBytes)
+	}
+	if groupedCursorRequest(req.Req) && !req.Req.GetCollectSearchReadUsage() {
+		// Preserve raw worker errors until retry selection has finished.
+		// No batch result escapes a failed attempt, including a failed refill.
+		attempt := *req
+		attempt.RetryErrors = slices.Clone(req.RetryErrors)
+		for {
+			result, err := c.searchWithWorkerStreams(ctx, &attempt, req.ReduceStreamChunkBytes)
+			if err == nil || ctx.Err() != nil || !retryableQueryError(err) || len(attempt.RetryErrors)+1 >= c.MaxRetries() {
+				return result, err
+			}
+			attempt.RetryErrors = append(attempt.RetryErrors, err)
+		}
 	}
 
 	vchannels, err := c.shardResolver.ResolveVChannels(ctx, req.Req.CollectionID)
@@ -278,7 +292,8 @@ func openVchannelStreams[T any](ctx context.Context, count int, open func(contex
 	return streams, plans, streamPlans, nil
 }
 
-func (c *legacyClient) searchStream(ctx context.Context, req *LegacySearchRequest, chunkBytes int) (*LegacySearchResult, error) {
+func (c *legacyClient) searchWithWorkerStreams(ctx context.Context, req *LegacySearchRequest, chunkBytes int) (*LegacySearchResult, error) {
+	c.shardClient.selection.maybeCleanup(time.Now())
 	vchannels, err := c.shardResolver.ResolveVChannels(ctx, req.Req.GetCollectionID())
 	if err != nil {
 		return nil, err
@@ -300,6 +315,7 @@ func (c *legacyClient) searchStream(ctx context.Context, req *LegacySearchReques
 				MVCC:            req.MVCC,
 				BarrierMVCC:     req.BarrierMVCC,
 				retryErrors:     req.RetryErrors,
+				batchGroups:     !req.AllowStreaming,
 				setupCtx:        setupCtx,
 				registerCancel:  register,
 			}, chunkBytes)
@@ -319,6 +335,20 @@ func (c *legacyClient) searchStream(ctx context.Context, req *LegacySearchReques
 		children := make([]searchreducestream.ReduceStream, len(vchannels))
 		for i := range vchannels {
 			children[i] = vchannelStreams[i][index]
+		}
+		if !req.AllowStreaming {
+			pager := newBatchGroupPager(ctx, request, children, false)
+			results, err := pager.CollectBatch()
+			if err != nil {
+				return nil, err
+			}
+			// CollectBatch joined any pre-output shard retry. Use the winning
+			// plans for cost attribution and any later field requery.
+			for i, plan := range streamPlans {
+				shardPlans[i] = *plan
+				applyLegacySearchPlan(results[i], *plan)
+			}
+			return &LegacySearchResult{Results: results, Plans: shardPlans}, nil
 		}
 		if req.Req.GetIsAdvanced() && (req.Req.GetGroupByFieldId() > 0 || len(req.Req.GetGroupByFieldIds()) > 0 || request.GetGroupByFieldId() > 0 || len(request.GetGroupByFieldIds()) > 0) {
 			finalStreams[index], err = searchreducestream.NewHybridGroupReduceStream(request, children, chunkBytes)

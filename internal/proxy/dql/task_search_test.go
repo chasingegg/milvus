@@ -3759,19 +3759,15 @@ func TestSearchTask_parseSearchInfo(t *testing.T) {
 			Value: "invalid",
 		})
 
-		spInvalidTopk65536 := append(spNoTopk, &commonpb.KeyValuePair{
+		maxTopK := paramtable.Get().QuotaConfig.TopKLimit.GetAsInt64()
+		spTopkTooLarge := append(spNoTopk, &commonpb.KeyValuePair{
 			Key:   TopKKey,
-			Value: "65536",
+			Value: strconv.FormatInt(maxTopK+1, 10),
 		})
 
 		spNoMetricType := append(spNoTopk, &commonpb.KeyValuePair{
 			Key:   TopKKey,
 			Value: "10",
-		})
-
-		spInvalidTopkPlusOffset := append(spNoTopk, &commonpb.KeyValuePair{
-			Key:   OffsetKey,
-			Value: "65535",
 		})
 
 		spNoSearchParams := append(spNoMetricType, &commonpb.KeyValuePair{
@@ -3805,9 +3801,15 @@ func TestSearchTask_parseSearchInfo(t *testing.T) {
 			Value: "-1",
 		})
 
+		// Each value fits on its own. Only their sum exceeds the window.
+		spInvalidTopkPlusOffset := append(noRoundDecimal, &commonpb.KeyValuePair{
+			Key:   OffsetKey,
+			Value: strconv.FormatInt(maxTopK, 10),
+		})
+
 		spInvalidOffsetTooLarge := append(noRoundDecimal, &commonpb.KeyValuePair{
 			Key:   OffsetKey,
-			Value: "16386",
+			Value: strconv.FormatInt(maxTopK+1, 10),
 		})
 
 		tests := []struct {
@@ -3816,7 +3818,7 @@ func TestSearchTask_parseSearchInfo(t *testing.T) {
 		}{
 			{"No_topk", spNoTopk},
 			{"Invalid_topk", spInvalidTopk},
-			{"Invalid_topk_65536", spInvalidTopk65536},
+			{"Invalid_topk_above_limit", spTopkTooLarge},
 			{"Invalid_topk_plus_offset", spInvalidTopkPlusOffset},
 			{"Invalid_round_decimal", spInvalidRoundDecimal},
 			{"Invalid_round_decimal_1000", spInvalidRoundDecimal2},

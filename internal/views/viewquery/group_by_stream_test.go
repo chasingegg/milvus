@@ -25,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
@@ -36,6 +37,7 @@ import (
 	chainexpr "github.com/milvus-io/milvus/internal/util/function/chain/expr"
 	"github.com/milvus-io/milvus/internal/util/function/chain/types"
 	"github.com/milvus-io/milvus/internal/util/searchutil/groupcursor"
+	"github.com/milvus-io/milvus/internal/views/execution"
 	"github.com/milvus-io/milvus/internal/views/execution/executiontest"
 	"github.com/milvus-io/milvus/internal/views/optimizer"
 	sq "github.com/milvus-io/milvus/internal/views/sqscheduler"
@@ -193,9 +195,9 @@ func compareGroupByStream(t *testing.T, ts *executiontest.Segments, nq, topk, gr
 	defer scheduler.Close()
 	server := NewFramework(groupTestProvider{ts.Collection, ts.Segments, request.Req.MvccTimestamp}, optimizer.NewNoopLocalOptimizer(), scheduler)
 	viewRequest := &viewpb.SearchOnViewRequest{ShardId: &viewpb.ShardID{Vchannel: "group-test"}, Version: &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{}}, Mvcc: &viewpb.QueryPlanMVCC{}, LegacyReq: request.Req}
-	run := func(stream bool) *schemapb.SearchResultData {
+	run := func() *schemapb.SearchResultData {
 		t.Helper()
-		ctx := context.WithValue(t.Context(), searchStreamContextKey{}, stream)
+		ctx := t.Context()
 		result, err := server.SearchOnView(ctx, viewRequest)
 		require.NoError(t, err)
 		results, err := segments.DecodeSearchResults(ctx, []*internalpb.SearchResults{result.LegacyResults})
@@ -203,12 +205,29 @@ func compareGroupByStream(t *testing.T, ts *executiontest.Segments, nq, topk, gr
 		require.Len(t, results, 1)
 		return results[0]
 	}
-	eager, streamed := run(false), run(true)
-	require.Len(t, streamed.Topks, int(nq))
-	for _, count := range streamed.Topks {
+	// The unary RPC now also iterates locally. Force the eager reference
+	// explicitly and observe native window preparation on the real unary path.
+	eager := func() *schemapb.SearchResultData {
+		disable := mockey.Mock((*execution.PreparedViewSearch).ConfigureGroupIteration).Return(false).Build()
+		defer disable.UnPatch()
+		return run()
+	}()
+	unary := func() *schemapb.SearchResultData {
+		pages := mockey.Mock(execution.PrepareGroupPage).Build()
+		defer pages.UnPatch()
+		data := run()
+		if len(plan.GetScorers()) == 0 && len(plan.GetQuerynodeFunctionChains()) == 0 {
+			require.Positive(t, pages.Times())
+		} else {
+			require.Zero(t, pages.Times())
+		}
+		return data
+	}()
+	require.Len(t, unary.Topks, int(nq))
+	for _, count := range unary.Topks {
 		require.Equal(t, want, count)
 	}
-	require.True(t, proto.Equal(eager, streamed), "grouped rows, scores, output fields and counts must agree")
+	require.True(t, proto.Equal(eager, unary), "grouped rows, scores, output fields and counts must agree")
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -216,7 +235,7 @@ func compareGroupByStream(t *testing.T, ts *executiontest.Segments, nq, topk, gr
 	viewRequest.AcceptGroupUpdates = true
 	ctx, cursor := groupcursor.Open(ctx, quota)
 	defer cursor.Close()
-	ctx = context.WithValue(ctx, searchStreamContextKey{}, true)
+
 	response, err := server.SearchOnView(ctx, viewRequest)
 	require.NoError(t, err)
 	remote := response.LegacyResults
