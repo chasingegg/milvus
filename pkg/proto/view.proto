@@ -461,6 +461,10 @@ message SearchOnViewRequest {
     repeated SegmentSelection sub_selections = 6;
     SearchExecutionOptions execution_options = 7;
     int64 stream_chunk_bytes = 8;
+    // A positive quota opens a request-scoped grouped candidate cursor.
+    int64 initial_group_quota = 9;
+    // Accept ordered candidate edits and pull subsequent frames on this RPC.
+    bool accept_group_updates = 10;
 }
 
 message SearchOnViewResponse {
@@ -472,16 +476,49 @@ message SearchOnViewStreamRequest {
     oneof payload {
         SearchOnViewRequest request = 1;
         SearchOnViewInterrupt interrupt = 2;
+        int64 next_group_quota = 3;
+        // Pull one more frame of the already granted group quota.
+        bool next_group_frame = 4;
     }
 }
 
 message SearchOnViewInterrupt {
 }
 
+// Marks the end of a replacement snapshot. Scores are larger-is-better.
+message GroupByPageEnd {
+    repeated float next_scores = 1;
+    repeated bool has_more = 2;
+}
+
+// Edits describe the next ordered candidate window. Blocks absent from the
+// edit sequence are removed. References address only the preceding complete
+// window on this RPC. Literal blocks carry inserted or replaced rows.
+message GroupByBlock {
+    oneof value {
+        internal.SearchResults rows = 1;
+        GroupByBlockRange retained = 2;
+    }
+}
+
+message GroupByBlockRange {
+    uint32 previous_block = 1;
+    uint32 first = 2;
+    uint32 count = 3;
+}
+
+message GroupByUpdate {
+    repeated GroupByBlock blocks = 1;
+    // Only the final frame commits the window and permits a new quota.
+    GroupByPageEnd end = 2;
+}
+
 message SearchOnViewStreamResponse {
     oneof payload {
         internal.SearchResults chunk = 1;
         internal.SearchResults metadata = 2;
+        GroupByPageEnd group_page_end = 3;
+        GroupByUpdate group_update = 4;
     }
 }
 

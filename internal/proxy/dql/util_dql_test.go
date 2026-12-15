@@ -70,9 +70,9 @@ func Test_NQLimit(t *testing.T) {
 
 func Test_TopKLimit(t *testing.T) {
 	paramtable.Init()
-	assert.Nil(t, validateLimit(16384, false))
+	assert.Nil(t, validateLimit(100000, false))
 	assert.Nil(t, validateLimit(1, false))
-	assert.Error(t, validateLimit(16385, false))
+	assert.Error(t, validateLimit(100001, false))
 	assert.Error(t, validateLimit(0, false))
 }
 

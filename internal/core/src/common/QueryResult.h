@@ -101,6 +101,30 @@ struct OffsetDisPairComparator {
     }
 };
 
+struct SearchResult;
+
+class GroupBySearchIterator {
+ public:
+    virtual ~GroupBySearchIterator() = default;
+
+    virtual int64_t
+    GroupCount(int64_t query) const = 0;
+
+    virtual bool
+    CanExpand(int64_t query) const = 0;
+
+    // Score of the next buffered candidate for continuation scheduling.
+    // ANN iterators do not certify a bound on all remaining candidates.
+    virtual float
+    Frontier(int64_t query) const = 0;
+
+    virtual void
+    Expand(SearchResult& result,
+           const std::vector<int64_t>& limits,
+           milvus::OpContext* op_context,
+           bool normalize_scores) = 0;
+};
+
 class VectorIterator {
  public:
     virtual ~VectorIterator() = default;
@@ -347,6 +371,7 @@ struct SearchResult {
     }
 
  public:
+    std::shared_ptr<milvus::OpContext> iterator_op_context_;
     int64_t total_nq_{0};
     int64_t unity_topK_{0};
     int64_t total_data_cnt_{0};
@@ -376,6 +401,8 @@ struct SearchResult {
     // mapping from one published generation. Keep that typed generation alive
     // until after vector_iterators_ and element_iterators_ are destroyed.
     std::shared_ptr<index::GrowingIndexSnapshotPin> growing_index_pin_;
+
+    std::shared_ptr<const void> vector_search_filter_owner_{};
 
     // Other iterator backing owners. Keep every lifetime anchor before the
     // iterator fields for reverse-order destruction.
@@ -428,7 +455,7 @@ struct SearchResult {
     FilteredVectorSearchFn filtered_vector_search_fn_{};
     TargetBitmapPtr vector_search_base_filter_{};
     BitsetView vector_search_base_filter_view_{};
-    std::shared_ptr<const void> vector_search_filter_owner_{};
+    std::shared_ptr<GroupBySearchIterator> group_by_iterator_;
     bool allow_filtered_vector_search_{true};
 
     // For two-stage search: count of rows that pass the filter in this segment

@@ -15,6 +15,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -26,6 +27,9 @@ type PreparedViewSearch struct {
 	request         *segcore.SearchRequest
 	chains          *preparedQueryNodeFunctionChains
 	memberReadUsage []*internalpb.QueryReadUsage
+	groupQuota      int64
+	iterateGroups   bool
+	stagedRefine    bool
 }
 
 func PrepareViewSearch(ctx context.Context, collection *segments.Collection, req *querypb.SearchRequest, selected []segments.Segment, nodeID int64) (*PreparedViewSearch, error) {
@@ -33,6 +37,46 @@ func PrepareViewSearch(ctx context.Context, collection *segments.Collection, req
 }
 
 func (p *PreparedViewSearch) Release() { p.request.Delete() }
+
+// ConfigureGroupIteration runs before the plan is shared by segment scan workers.
+// A scoring chain requires its full candidate set before changing scores.
+func (p *PreparedViewSearch) ConfigureGroupIteration(segmentCount int, quota int64, prefetch bool) bool {
+	if p.stagedRefine || p.chains == nil || p.chains.l0 != nil || p.chains.l1 != nil {
+		return false
+	}
+	k := p.request.Plan().GetTopK()
+	if quota > 0 && quota < k {
+		segmentCount *= int(1 + (k-1)/quota)
+	}
+	p.iterateGroups = p.request.Plan().ConfigureGroupByIteration(segmentCount, prefetch)
+	return p.iterateGroups
+}
+
+func (p *PreparedViewSearch) IteratesGroups() bool { return p.iterateGroups }
+
+// PrepareGroupPage advances the retained native results before the ordinary reduce,
+// field fetch and encoding stages run on this replacement snapshot.
+func PrepareGroupPage(ctx context.Context, parts []*ViewSearchPart, quota int64) (*viewpb.GroupByPageEnd, error) {
+	p := parts[0].PreparedViewSearch
+	results := make([]*segments.SearchResult, len(parts))
+	for i, part := range parts {
+		results[i] = part.result
+	}
+	var end *viewpb.GroupByPageEnd
+	if quota > 0 {
+		end = &viewpb.GroupByPageEnd{}
+	}
+	if err := segcore.PullGroupByWindow(ctx, p.request.Plan(), results, p.search.nq, segments.GetSQPool(), quota, end); err != nil {
+		return nil, err
+	}
+	p.groupQuota = quota
+	for _, part := range parts {
+		if err := part.export(ctx); err != nil {
+			return nil, err
+		}
+	}
+	return end, nil
+}
 
 func (p *PreparedViewSearch) attachReadUsage() {
 	for i, usage := range p.memberReadUsage {
@@ -151,6 +195,8 @@ func (t *Search) prepareSegmentSearch(selected []segments.Segment) (_ *PreparedV
 		}
 	}
 	if !filterOnly {
+		info := plan.GetVectorAnns().GetQueryInfo()
+		prepared.stagedRefine = info.GetSearchTopkRatio() > 0 && info.GetRefineTopkRatio() > 0
 		prepared.chains, err = prepareQueryNodeFunctionChainsFromPlan(plan, t.collection.Schema())
 		if err != nil {
 			return nil, err
@@ -205,6 +251,9 @@ func (p *ViewSearchPart) finishScan(ctx context.Context, deferExport bool) error
 	p.count, err = prepareViewCandidates(ctx, []*ViewSearchPart{p}, segcore.PrepareAll)
 	if err != nil {
 		return err
+	}
+	if p.iterateGroups {
+		return nil
 	}
 	return p.export(ctx)
 }
@@ -307,7 +356,11 @@ func ReduceViewSearch(ctx context.Context, parts []*ViewSearchPart) (*ViewSearch
 	nqOffset := 0
 	for i, nq := range t.originNqs {
 		// Each logical request reduces its own slice with its requested TopK.
-		reduced, err := t.executeGoReduce(frames, t.originTopks[i], groupBy, nqOffset, int(nq))
+		k := t.originTopks[i]
+		if p.groupQuota > 0 {
+			k = min(k, p.groupQuota)
+		}
+		reduced, err := t.executeGoReduce(frames, k, groupBy, nqOffset, int(nq))
 		if err != nil {
 			return nil, err
 		}

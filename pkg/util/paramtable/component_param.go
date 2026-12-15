@@ -2919,6 +2919,7 @@ type proxyConfig struct {
 
 	SlowQuerySpanInSeconds ParamItem `refreshable:"true"`
 	QueryNodePoolingSize   ParamItem `refreshable:"false"`
+	GroupByScoreAware      ParamItem `refreshable:"true"`
 	EnableReduceStream     ParamItem `refreshable:"true"`
 	ReduceStreamChunkBytes ParamItem `refreshable:"true"`
 
@@ -3757,10 +3758,19 @@ Disabled if the value is less or equal to 0.`,
 		Key:          "proxy.queryView.enableReduceStream",
 		Version:      "3.1.0",
 		DefaultValue: "true",
-		Doc:          "Refreshable. Route supported new requests through Streaming Reduce. Streaming Search and Query stay on SearchOnViewStream/QueryOnViewStream without latency-weighted selection or hedging; batch requests (enableReduceStream=false) use adaptive replica selection and hedging.",
+		Doc:          "Refreshable. Select streaming or batch reduction. Eligible grouped searches use worker cursor RPCs in both modes. Only unary requests use adaptive replica selection and hedging.",
 		Export:       true,
 	}
 	p.EnableReduceStream.Init(base.mgr)
+
+	p.GroupByScoreAware = ParamItem{
+		Key:          "proxy.queryView.groupByScoreAware",
+		Version:      "3.1.0",
+		DefaultValue: "false",
+		Doc:          "Continue a full group-by window when a worker can match or beat its weakest score. Both batch and streaming reduction support this. ANN frontiers are estimates.",
+		Export:       true,
+	}
+	p.GroupByScoreAware.Init(base.mgr)
 
 	const defaultReduceStreamChunkBytes = "262144"
 	p.ReduceStreamChunkBytes = ParamItem{
