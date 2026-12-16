@@ -345,7 +345,8 @@ VectorMemIndex<T>::LoadWithoutAssemble(const BinarySet& binary_set,
         }
         ImportValidData(index_, load_options);
     } else {
-        auto stat = index_.Deserialize(binary_set, config, load_options);
+        auto stat = index_.Deserialize(
+            binary_set, MakeSyncLoadConfig(config), load_options);
         if (stat != knowhere::Status::success)
             ThrowInfo(ErrorCode::UnexpectedError,
                       "failed to Deserialize index: {}",
@@ -1356,7 +1357,7 @@ VectorMemIndex<T>::LoadFromFile(const Config& config) {
         embedding_list_raw_index_writer_ptr->Finish();
     }
 
-    auto conf = config;
+    auto conf = MakeSyncLoadConfig(config);
     conf.erase(MMAP_FILE_PATH);
     conf[ENABLE_MMAP] = true;
     if (is_embedding_list) {

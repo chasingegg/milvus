@@ -44,6 +44,13 @@ namespace milvus::index {
 constexpr const char* VALID_DATA_KEY = "valid_data";
 constexpr const char* VALID_DATA_COUNT_KEY = "valid_data_count";
 
+inline Config
+MakeSyncLoadConfig(Config config) {
+    // Keep Milvus 3.0 on synchronous I/O regardless of stored index parameters.
+    config["enable_async_load"] = false;
+    return config;
+}
+
 struct PreparedVectorInput {
     Config config;
     DatasetPtr dataset;

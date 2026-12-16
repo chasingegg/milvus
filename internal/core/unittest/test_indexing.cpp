@@ -348,6 +348,19 @@ TEST(Indexing, BinaryBruteForce) {
     ASSERT_EQ(json_str, ref_str);
 }
 
+TEST(Indexing, ForceSynchronousIndexLoad) {
+    EXPECT_EQ(milvus::index::MakeSyncLoadConfig({}).at("enable_async_load"),
+              false);
+    for (const auto& value : {Config(true), Config("true")}) {
+        const Config params = {{"enable_async_load", value},
+                               {"enable_mmap", true}};
+        const auto config = milvus::index::MakeSyncLoadConfig(params);
+        EXPECT_EQ(config.at("enable_async_load"), false);
+        EXPECT_EQ(config.at("enable_mmap"), true);
+        EXPECT_EQ(params.at("enable_async_load"), value);
+    }
+}
+
 TEST(Indexing, Naive) {
     constexpr int N = 10000;
     constexpr int TOPK = 10;

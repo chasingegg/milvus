@@ -13,8 +13,9 @@
 
 milvus_add_pkg_config("milvus-common")
 set_property(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} PROPERTY INCLUDE_DIRECTORIES "")
-set( MILVUS-COMMON-VERSION 5555ae1e9675249963c5ffa27d65e8d0f2de3739 )
-set( GIT_REPOSITORY "https://github.com/zilliztech/milvus-common.git")
+# Keep the 3.0 cache code and add the admission APIs required by Cardinal.
+set( MILVUS-COMMON-VERSION 7d2d4a2732be034428016965a87deee171447ba7 )
+set( GIT_REPOSITORY "https://github.com/chasingegg/milvus-common.git")
 
 message(STATUS "milvus-common repo: ${GIT_REPOSITORY}")
 message(STATUS "milvus-common version: ${MILVUS-COMMON-VERSION}")

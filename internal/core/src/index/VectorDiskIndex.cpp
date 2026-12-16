@@ -1060,8 +1060,7 @@ VectorDiskAnnIndex<T>::CleanLocalData() {
 template <typename T>
 inline knowhere::Json
 VectorDiskAnnIndex<T>::update_load_json(const Config& config) {
-    knowhere::Json load_config;
-    load_config.update(config);
+    auto load_config = MakeSyncLoadConfig(config);
 
     // set data path
     auto local_index_path_prefix = file_manager_->GetLocalIndexObjectPrefix();
