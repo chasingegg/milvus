@@ -74,7 +74,67 @@ The quota still caps each child at K. Buffered rows can cause conservative extra
 - The stream owns the view pin, native results and search plan. Exhaustion, early close, cancellation, invalid continuation and worker failures unwind these resources. Continuations stay on the same RPC. The existing shard/whole-attempt retry boundaries determine when Proxy can discard a failed snapshot and restart.
 - The local group quota is independent of the K in the response metadata and of the gRPC chunk size. Group sizes above one, strict grouping, composite keys, exhausted/empty segments and NQ batches use the ordinary decoding and reduction contracts.
 
+## Ordered window merging
+
+With reduce stream enabled, QueryView runs the shard and final reducers in Proxy. Each quota refill can change the winners in a previously accepted prefix. The pager keeps the worker blocks and merges the affected windows again. Before this change the generic ordered stream expanded those blocks into per-hit units, rebuilt the set of ready children for each selection, hashed composite keys and copied accepted units into response columns. A separate final grouping pass copied even single-member groups. The [3.0 comparison](https://github.com/jamesgao-jpg/milvus/pull/7) instead advances child cursors under pull credits, with shard reduction in two separate delegators.
+
+The ordered pager now merges decoded windows directly when the PK is int64, the group key is a single non-null integer column and the window has no projected fields or element indices. Each child cursor references its current ID, score and group columns. The merge compares scores and then PKs, counts accepted members by integer key and deduplicates accepted PKs at the shard. The root applies group offset. Output chunks own their column storage and use the existing row-size budget. The pager can still revisit a window after a refill. This change reduces the work per merge and leaves the quota, cutoff and network protocols intact.
+
+Before taking this path the reducer checks all frames, including the unused tail, for status, frame shape, metric, query order and column eligibility. Any failed check delegates the whole window to the existing ordered reducer before any metadata is consumed. Composite or nullable keys with nulls, string PKs and projected fields keep that reducer. For a single member per group the final stream already emits one row in group order, so Proxy can skip the second grouping pass. Multi-member regrouping and hybrid candidate preservation keep their previous behavior.
+
+### CPU and allocation diagnosis
+
+A separate diagnostic run profiled the Proxy process for 12 score-aware requests on the disjoint layout, one warm-up and one repeat per query. The table reports sampled CPU time across all Proxy threads. Cumulative entries overlap. They exclude worker processes and cannot be summed to obtain wall time.
+
+| Proxy measurement | #1 before | #1 after |
+| --- | ---: | ---: |
+| Process CPU samples | 19.83 s | 2.58 s |
+| Window merge, cumulative | 12.86 s | 1.06 s |
+| GC marking (`runtime.gcDrain`), cumulative | 4.58 s | 0.37 s |
+| Final regroup, cumulative | 0.91 s | skipped |
+| Sampled Go allocation volume | 4,914 MiB | 829 MiB |
+
+The old `produceNextUnit` call tree alone accounted for 9.87 CPU seconds, 49.8% of Proxy samples. The new direct cursor loop handles that work on these inputs. The separate `integerGroupCount` check still cost 0.43 CPU seconds after the change.
+
+The isolated `BenchmarkGroupPageTop100K` uses decoded inputs. Medians below are over three runs, each containing eight window merges with four Go threads. These times exclude native search, network transfer, quota refills and Proxy finalization.
+
+| Window | Time before → after | Allocated bytes per merge | Allocations per merge |
+| --- | ---: | ---: | ---: |
+| Four children, shard | 231.8 → 23.7 ms | 76.92 → 6.84 MB | 1,351,071 → 713 |
+| Two children, root | 210.6 → 14.4 ms | 71.20 → 4.47 MB | 1,550,024 → 445 |
+
+### Top100K rerun with the ordered merge
+
+The baseline is [13b989f32f](https://github.com/chasingegg/milvus/commit/13b989f32fe7e2f3d7f24ce5530018ca65fce447). Before and after both use reduce stream. Batch controls use the updated build with reduce stream disabled.
+
+| Layout | Path | P50 ms | P95 ms | Worker MB | Delegator hop MB | Total MB | Group and ID recall |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| All winners on two QNs | #1 quantity first, before | 969.1 | 985.9 | 2.429 | 0.000 | 2.429 | 100.00000% |
+| All winners on two QNs | #1 quantity first, after | 342.5 | 351.9 | 2.429 | 0.000 | 2.429 | 100.00000% |
+| All winners on two QNs | #1 quantity first, batch control | 454.2 | 466.7 | 2.429 | 0.000 | 2.429 | 100.00000% |
+| All winners on two QNs | #1 score aware, before | 974.5 | 996.1 | 2.429 | 0.000 | 2.429 | 100.00000% |
+| All winners on two QNs | #1 score aware, after | 338.5 | 353.3 | 2.429 | 0.000 | 2.429 | 100.00000% |
+| All winners on two QNs | #1 score aware, batch control | 547.1 | 557.8 | 2.429 | 0.000 | 2.429 | 100.00000% |
+| All winners on two QNs | #7 reference | 594.9 | 609.4 | 2.742 | 1.558 | 4.301 | 100.00000% |
+| Disjoint keys | #1 quantity first, before | 456.4 | 472.5 | 1.022 | 0.000 | 1.022 | 30.98383% |
+| Disjoint keys | #1 quantity first, after | 117.1 | 129.4 | 1.022 | 0.000 | 1.022 | 30.98383% |
+| Disjoint keys | #1 quantity first, batch control | 169.8 | 183.6 | 1.022 | 0.000 | 1.022 | 30.98383% |
+| Disjoint keys | #1 score aware, before | 1161.7 | 1190.3 | 2.437 | 0.000 | 2.437 | 99.99983% |
+| Disjoint keys | #1 score aware, after | 404.1 | 419.4 | 2.437 | 0.000 | 2.437 | 99.99983% |
+| Disjoint keys | #1 score aware, batch control | 648.5 | 663.5 | 2.437 | 0.000 | 2.437 | 99.99983% |
+| Disjoint keys | #7 reference | 680.2 | 697.6 | 2.565 | 1.567 | 4.132 | 99.99983% |
+
+For score-aware search, ordered-stream P50 fell by 65.3% when two QNs held every winner and by 65.2% when keys were disjoint. On these layouts it was 43.1% and 40.6% lower than [#7 at 59795aa35b](https://github.com/jamesgao-jpg/milvus/pull/7), respectively. Both searches returned the same winning-ID sets as #7. The branches and service topologies differ, so only the #1 before/after pair isolates the merge change.
+
+All searches returned 100,000 distinct groups. All 120 paired #1 stream comparisons had identical ordered ID files, quota refill counts, response frame counts and total protobuf byte counts. The default still prioritizes quantity. In the disjoint layout its initial quotas filled K with only 30.98383% recall. Score aware refilled only the two hot QNs and reached 99.99983% recall. The one near-tie versus the float32 oracle on query 763 is described below.
+
+One ARM64 host, loopback gRPC, fixed routing, 500,000 real 768-dimensional embeddings, synthetic grouping and placement, two sealed IVF_FLAT segments per worker, eight workers, NQ 1 and group size 1. Each row covers 30 unprofiled searches across six queries. MB is mean bidirectional protobuf payload per search across all hops, excluding transport framing. #7 also runs two delegator processes. Both builds used GCC 12 release segcore and Go tests with optimizations and inlining disabled.
+
+[Method and build details](../../../benchmark_results/groupby_cross_qn_top100k/README.md#ordered-window-merge-rerun) and [420 per-request observations](../../../benchmark_results/groupby_cross_qn_top100k/runs-ordered-merge.csv).
+
 ## Top100K stopping policy comparison
+
+These earlier measurements predate the ordered window optimization.
 
 Every measured request returned 100,000 distinct groups. **Filling K early can cost recall.** With disjoint keys, the first 12,500 groups from each worker filled K immediately. Quantity first recovered 30.98383% of the true groups. Score aware raised each hot QN’s quota from 12,500 to 84,375 in one refill, bringing group and winning-ID recall to 99.99983%. The other six QNs received no refill.
 

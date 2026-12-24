@@ -1989,8 +1989,9 @@ func (t *SearchTask) consumeSearchResultStream(
 	} else if len(data.GetTopks()) > 0 {
 		data.TopK = data.GetTopks()[len(data.GetTopks())-1]
 	}
+	// A single accepted member already puts its group in final order.
 	// Composite-key aggregation preserves Batch's accepted-hit walk order.
-	if !preserveCandidates && len(groupByFieldIDs) > 0 && (t.aggCtx == nil || len(groupByFieldIDs) == 1) {
+	if !preserveCandidates && request.GetGroupSize() > 1 && len(groupByFieldIDs) > 0 && (t.aggCtx == nil || len(groupByFieldIDs) == 1) {
 		var err error
 		data, err = regroupFinalSearchResult(data, groupByFieldIDs)
 		if err != nil {

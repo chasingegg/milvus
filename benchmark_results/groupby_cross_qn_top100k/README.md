@@ -8,6 +8,29 @@
 
 [The design and measurements](../../docs/design-docs/design_docs/20261210-qn-groupby-iteration.md) describe the two modes, query placement and recall definition.
 
+## Ordered window merge rerun
+
+[runs-ordered-merge.csv](runs-ordered-merge.csv) contains 420 measured requests. The [data layout](#data-layout) and [measurement boundaries](#measurement-boundaries) below also apply here. Both layouts use the same six vectors as the earlier experiment. Each query ran once per mode to warm up and five times per mode for timing. We issued one request at a time. The seven modes rotated by one position per vector and per repeat. Each P50 and P95 uses 30 requests and linear interpolation. The 30 observations include repeated measurements of six queries.
+
+| CSV prefix | Implementation |
+| --- | --- |
+| `before_` | #1 at [13b989f32f](https://github.com/chasingegg/milvus/commit/13b989f32fe7e2f3d7f24ce5530018ca65fce447), ordered stream |
+| `after_` | #1 with direct integer window merging and single-member finalization, ordered stream |
+| `batch_` | #1 in the updated checkout, reduce stream disabled |
+| `pr7` | [#7 at 59795aa35b](https://github.com/jamesgao-jpg/milvus/commit/59795aa35b00875c463d62e7860c5c5938a9f668), ordered stream |
+
+The `count` suffix means quantity first. The `score` suffix enables score-aware stopping. The two #1 Proxy binaries used the same eight running workers. A Go overlay restored the previous Proxy and stream reducer for the baseline. The batch and optimized stream cases used the same Proxy binary. The #7 workers read the same serialized indexes and used two additional delegator processes. This isolates the #1 change more closely than a comparison across branches.
+
+For every response we checked that the returned key matches its row ID and that there are exactly 100,000 distinct groups. We checked the sorted ID digest against the previous run and compared ordered ID digests for #1 with the same query and policy. The CSV includes both digests. Group recall and winning-ID recall divide the corresponding match counts by 100,000. The hot and cold refill columns count quota requests to the first two and remaining six workers. They do not apply to #7's pull protocol. `payload_bytes` sums request and response protobuf bytes across all hops. It equals `worker_bytes` plus `delegator_proxy_bytes`.
+
+For an isolated comparison, copy the benchmark file into the previous checkout as well and use the same build settings. The benchmark provides decoded pages, bypassing native search, the network and Proxy finalization.
+
+```sh
+GOMAXPROCS=4 go test -tags dynamic,test -gcflags='all=-N -l' -count=3 \
+    -run '^$' -bench '^BenchmarkGroupPageTop100K$' -benchmem -benchtime=8x \
+    ./internal/util/searchutil/reduce_stream
+```
+
 ## Score-aware Top100K comparison
 
 [runs-score-aware.csv](runs-score-aware.csv) has 300 timed requests. Each layout has six held-out query rows (137, 298, 266, 763, 740, 857), five modes and five repeats. Each query and mode had one unmeasured warm-up per layout. Only one request was in flight. Rotating the five modes by one position per repeat puts each mode in each position once per vector. Use the median and linearly interpolated 95th percentile of the 30 request times per layout and mode. Repeats measure timing variability on six queries.

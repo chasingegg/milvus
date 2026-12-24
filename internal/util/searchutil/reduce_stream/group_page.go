@@ -55,7 +55,11 @@ func NewGroupPageReducer(req *internalpb.SearchRequest, children []ReduceStream,
 			return nil, err
 		}
 		defer stream.Close()
-		stream.(*OrderedReduceStream).limit = target
+		ordered := stream.(*OrderedReduceStream)
+		ordered.limit = target
+		if page, err := ordered.integerGroupPage(pages); page != nil || err != nil {
+			return page, err
+		}
 		return reduce.ReadGroupPage(stream, req.GetTopk())
 	})
 }
