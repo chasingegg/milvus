@@ -37,6 +37,7 @@ import (
 	"github.com/milvus-io/milvus/internal/agg"
 	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/reduce"
+	"github.com/milvus-io/milvus/internal/util/searchutil/groupcursor"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	serviceinterceptor "github.com/milvus-io/milvus/internal/util/streamingutil/service/interceptor"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
@@ -338,7 +339,8 @@ func TestSearchOnViewStreamSendsGroupByColumns(t *testing.T) {
 			Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{1, 1, 2, 1, 2}}},
 		}},
 	}}
-	server := (&streamWorker{result: result}).framework()
+	streamCalls := make(chan bool, 2)
+	server := (&streamWorker{result: result, observeSearch: func(ctx context.Context) { streamCalls <- groupcursor.From(ctx) != nil }}).framework()
 	client, cleanup := startSearchStreamTestServer(t, server)
 	defer cleanup()
 	request := streamTestRequest()
@@ -346,6 +348,10 @@ func TestSearchOnViewStreamSendsGroupByColumns(t *testing.T) {
 	request.LegacyReq.GroupByFieldIds = []int64{100}
 	request.LegacyReq.GroupSize = 2
 	request.StreamChunkBytes = 1
+	_, err := client.SearchOnView(t.Context(), request)
+	require.NoError(t, err)
+	require.False(t, <-streamCalls)
+	request.InitialGroupQuota = 1
 	stream, err := reduce.NewSearchGRPCReduceStream(context.Background(), client, request)
 	require.NoError(t, err)
 	defer stream.Close()
@@ -359,6 +365,7 @@ func TestSearchOnViewStreamSendsGroupByColumns(t *testing.T) {
 		ids = append(ids, chunk.GetResultData().GetIds().GetIntId().GetData()...)
 		groups = append(groups, chunk.GetResultData().GetGroupByFieldValues()[0].GetScalars().GetLongData().GetData()...)
 	}
+	require.True(t, <-streamCalls)
 	require.Equal(t, []int64{1, 2, 3, 10, 11}, ids)
 	require.Equal(t, []int64{1, 1, 2, 1, 2}, groups)
 }
@@ -799,6 +806,7 @@ func streamTestResult() *internalpb.SearchResults {
 // The transport tests supply completed worker results and exercise the real
 // Framework stream handlers, including chunking, cancellation and wire errors.
 type streamWorker struct {
+	observeSearch func(context.Context)
 	nodeExecution
 	result           *internalpb.SearchResults
 	queryResult      *internalpb.RetrieveResults
@@ -816,6 +824,9 @@ func (w *streamWorker) framework() *Framework {
 }
 
 func (w *streamWorker) search(ctx context.Context, req *viewpb.SearchOnViewRequest) (*internalpb.SearchResults, error) {
+	if w.observeSearch != nil {
+		w.observeSearch(ctx)
+	}
 	w.request = req.LegacyReq
 	w.selection = req.SegmentSelection
 	if w.started != nil {
@@ -867,6 +878,210 @@ func TestFrameworkStreamInitialMessage(t *testing.T) {
 			require.Equal(t, tc.want, status.Code(err))
 			_, err = q.Recv()
 			require.Equal(t, tc.want, status.Code(err))
+		})
+	}
+}
+
+func TestSearchStreamGroupCursorLifetime(t *testing.T) {
+	for _, action := range []string{"advance", "cancel", "invalid"} {
+		t.Run(action, func(t *testing.T) {
+			released := make(chan struct{})
+			result := streamTestResult()
+			scheduler := &streamWorker{result: result, observeSearch: func(ctx context.Context) {
+				cursor := groupcursor.From(ctx)
+				cursor.Defer(func() { close(released) })
+				cursor.End = &viewpb.GroupByPageEnd{HasMore: []bool{true, true}, NextScores: []float32{.8, .7}}
+				cursor.Next = func(k int64) (*internalpb.SearchResults, error) {
+					cursor.End = &viewpb.GroupByPageEnd{HasMore: []bool{false, false}, NextScores: []float32{0, 0}}
+					return result, nil
+				}
+			}}
+			client, cleanup := startSearchStreamTestServer(t, scheduler.framework())
+			defer cleanup()
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			stream, err := client.SearchOnViewStream(ctx)
+			require.NoError(t, err)
+			req := streamTestRequest()
+			req.InitialGroupQuota = 1
+			req.LegacyReq.GroupByFieldIds = []int64{200}
+			require.NoError(t, stream.Send(&viewpb.SearchOnViewStreamRequest{Payload: &viewpb.SearchOnViewStreamRequest_Request{Request: req}}))
+			readEnd := func() *viewpb.GroupByPageEnd {
+				for {
+					r, err := stream.Recv()
+					require.NoError(t, err)
+					if end := r.GetGroupPageEnd(); end != nil {
+						return end
+					}
+					require.NotNil(t, r.GetChunk())
+				}
+			}
+			require.True(t, readEnd().HasMore[0])
+			select {
+			case <-released:
+				t.Fatal("released view between pages")
+			default:
+			}
+			switch action {
+			case "advance":
+				require.NoError(t, stream.Send(&viewpb.SearchOnViewStreamRequest{Payload: &viewpb.SearchOnViewStreamRequest_NextGroupQuota{NextGroupQuota: 3}}))
+				require.Equal(t, []bool{false, false}, readEnd().HasMore)
+				_, err = stream.Recv()
+				require.ErrorIs(t, err, io.EOF)
+			case "invalid":
+				require.NoError(t, stream.Send(&viewpb.SearchOnViewStreamRequest{Payload: &viewpb.SearchOnViewStreamRequest_NextGroupQuota{NextGroupQuota: 1}}))
+				_, err = stream.Recv()
+				require.ErrorContains(t, viewerror.ConvertViewError("SearchOnViewStream", err), "quota must increase")
+			case "cancel":
+				cancel()
+			}
+			select {
+			case <-released:
+			case <-time.After(5 * time.Second):
+				t.Fatal("view pin retained after RPC termination")
+			}
+		})
+	}
+}
+
+// A single consumer may ask for K after the RPC was opened with a smaller quota.
+func TestReadGroupPageHonorsFirstDemand(t *testing.T) {
+	for _, resumable := range []bool{true, false} {
+		t.Run(fmt.Sprint(resumable), func(t *testing.T) {
+
+			result := streamTestResult()
+			sched := &streamWorker{result: result}
+			advanced := make(chan int64, 1)
+			if resumable {
+				sched.observeSearch = func(ctx context.Context) {
+					c := groupcursor.From(ctx)
+					c.End = &viewpb.GroupByPageEnd{HasMore: []bool{true, true}, NextScores: []float32{1, 1}}
+					c.Next = func(k int64) (*internalpb.SearchResults, error) {
+						advanced <- k
+						c.End = &viewpb.GroupByPageEnd{HasMore: []bool{false, false}, NextScores: []float32{0, 0}}
+						return result, nil
+					}
+				}
+			}
+			client, done := startSearchStreamTestServer(t, sched.framework())
+			defer done()
+			req := streamTestRequest()
+			req.InitialGroupQuota = 1
+			req.LegacyReq.GroupByFieldIds = []int64{200}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			stream, err := reduce.NewSearchGRPCReduceStream(ctx, client, req)
+			require.NoError(t, err)
+			page, err := reduce.ReadGroupPage(stream, 3)
+			require.NoError(t, err)
+			require.NotEmpty(t, page.Chunks)
+			if resumable {
+				require.Equal(t, []bool{false, false}, page.End.GetHasMore())
+				require.Equal(t, int64(3), <-advanced)
+			} else {
+				require.Nil(t, page.End)
+			}
+			require.NoError(t, stream.Close())
+			require.NoError(t, stream.Close())
+		})
+	}
+}
+
+// Exercise the negotiated protocol on the real bidirectional RPC. The same
+// PK can occur in two queries and a retained group can change its best row.
+func TestGroupUpdateRPCReplacesRows(t *testing.T) {
+	makeResult := func(ids []int64, keys []int64, scores []float32, counts []int64) *internalpb.SearchResults {
+		r := streamTestResult()
+		r.ResultData.Ids.GetIntId().Data = ids
+		r.ResultData.Scores = scores
+		r.ResultData.Topks = counts
+		r.ResultData.GroupByFieldValues = []*schemapb.FieldData{{FieldId: 200, Type: schemapb.DataType_Int64,
+			Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: keys}}}}}}
+		return r
+	}
+	first := makeResult([]int64{1, 2, 1, 8}, []int64{10, 20, 10, 80}, []float32{9, 8, 7, 6}, []int64{2, 2})
+	second := makeResult([]int64{3, 2, 5, 8, 1}, []int64{10, 20, 50, 80, 10}, []float32{10, 8, 4, 11, 7}, []int64{3, 2})
+	second.ScannedRemoteBytes = 55
+	scheduler := &streamWorker{result: first, observeSearch: func(ctx context.Context) {
+		c := groupcursor.From(ctx)
+		c.End = &viewpb.GroupByPageEnd{HasMore: []bool{true, true}, NextScores: []float32{8, 6}}
+		c.Next = func(k int64) (*internalpb.SearchResults, error) {
+			c.End = &viewpb.GroupByPageEnd{HasMore: []bool{false, false}, NextScores: []float32{0, 0}}
+			return second, nil
+		}
+	}}
+	client, done := startSearchStreamTestServer(t, scheduler.framework())
+	defer done()
+	req := streamTestRequest()
+	req.InitialGroupQuota = 2
+	req.AcceptGroupUpdates = true
+	req.StreamChunkBytes = 64
+	req.LegacyReq.GroupByFieldIds = []int64{200}
+	stream, err := reduce.NewSearchGRPCReduceStream(t.Context(), client, req)
+	require.NoError(t, err)
+	defer stream.Close()
+	for _, pair := range []struct {
+		k      int64
+		result *internalpb.SearchResults
+	}{{2, first}, {3, second}} {
+		page, err := reduce.ReadGroupPage(stream, pair.k)
+		require.NoError(t, err)
+		var ids, keys []int64
+		var scores []float32
+		var remote int64
+		for _, chunk := range page.Chunks {
+			d := chunk.ResultData
+			remote += chunk.GetScannedRemoteBytes()
+			ids = append(ids, d.GetIds().GetIntId().GetData()...)
+			scores = append(scores, d.GetScores()...)
+			if g := reduce.FindGroupByFieldData(d, 200, false); g != nil {
+				keys = append(keys, g.GetScalars().GetLongData().GetData()...)
+			}
+		}
+		require.Equal(t, pair.result.GetScannedRemoteBytes(), remote)
+		require.Equal(t, pair.result.ResultData.Scores, scores)
+		require.Equal(t, pair.result.ResultData.Ids.GetIntId().Data, ids)
+		require.Equal(t, pair.result.ResultData.GroupByFieldValues[0].GetScalars().GetLongData().Data, keys)
+	}
+}
+
+func TestGroupUpdateCreditGate(t *testing.T) {
+	for _, action := range []string{"invalid_command", "cancel"} {
+		t.Run(action, func(t *testing.T) {
+			released := make(chan struct{})
+			s := &streamWorker{result: streamTestResult(), observeSearch: func(ctx context.Context) {
+				c := groupcursor.From(ctx)
+				c.Defer(func() { close(released) })
+				c.End = &viewpb.GroupByPageEnd{HasMore: []bool{true, true}, NextScores: []float32{1, 1}}
+				c.Next = func(int64) (*internalpb.SearchResults, error) { return nil, merr.ErrServiceInternal }
+			}}
+			client, done := startSearchStreamTestServer(t, s.framework())
+			defer done()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			rpc, err := client.SearchOnViewStream(ctx)
+			require.NoError(t, err)
+			req := streamTestRequest()
+			req.InitialGroupQuota = 1
+			req.AcceptGroupUpdates = true
+			req.StreamChunkBytes = 1
+			require.NoError(t, rpc.Send(&viewpb.SearchOnViewStreamRequest{Payload: &viewpb.SearchOnViewStreamRequest_Request{Request: req}}))
+			frame, err := rpc.Recv()
+			require.NoError(t, err)
+			require.NotNil(t, frame.GetGroupUpdate())
+			require.Nil(t, frame.GetGroupUpdate().End)
+			if action == "cancel" {
+				cancel()
+			} else {
+				require.NoError(t, rpc.Send(&viewpb.SearchOnViewStreamRequest{Payload: &viewpb.SearchOnViewStreamRequest_NextGroupQuota{NextGroupQuota: 3}}))
+				_, err = rpc.Recv()
+				require.ErrorContains(t, viewerror.ConvertViewError("SearchOnViewStream", err), "frame credit")
+			}
+			select {
+			case <-released:
+			case <-time.After(5 * time.Second):
+				t.Fatal("frame wait retained view pin")
+			}
 		})
 	}
 }

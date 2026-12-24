@@ -1636,6 +1636,7 @@ func (t *SearchTask) executeByQueryView(ctx context.Context) error {
 	// Refresh applies to new requests, not retries or Hybrid sub-searches.
 	enableReduceStream := !t.GetCollectSearchReadUsage() && paramtable.Get().ProxyCfg.EnableReduceStream.GetAsBool()
 	reduceStreamChunkBytes := paramtable.Get().ProxyCfg.ReduceStreamChunkBytes.GetAsInt()
+	groupByScoreAware := paramtable.Get().ProxyCfg.GroupByScoreAware.GetAsBool()
 	searchRequest := t.SearchRequest
 	if enableReduceStream && len(t.orderByFields) > 0 &&
 		(t.GetGroupByFieldId() > 0 || len(t.GetGroupByFieldIds()) > 0) {
@@ -1658,6 +1659,7 @@ func (t *SearchTask) executeByQueryView(ctx context.Context) error {
 			Req:                    searchRequest,
 			BarrierMVCC:            t.MvccTimestamp,
 			AllowStreaming:         enableReduceStream,
+			GroupByScoreAware:      groupByScoreAware,
 			ReduceStreamChunkBytes: reduceStreamChunkBytes,
 			RetryErrors:            retryErrors,
 		})
@@ -1987,8 +1989,9 @@ func (t *SearchTask) consumeSearchResultStream(
 	} else if len(data.GetTopks()) > 0 {
 		data.TopK = data.GetTopks()[len(data.GetTopks())-1]
 	}
+	// A single accepted member already puts its group in final order.
 	// Composite-key aggregation preserves Batch's accepted-hit walk order.
-	if !preserveCandidates && len(groupByFieldIDs) > 0 && (t.aggCtx == nil || len(groupByFieldIDs) == 1) {
+	if !preserveCandidates && request.GetGroupSize() > 1 && len(groupByFieldIDs) > 0 && (t.aggCtx == nil || len(groupByFieldIDs) == 1) {
 		var err error
 		data, err = regroupFinalSearchResult(data, groupByFieldIDs)
 		if err != nil {

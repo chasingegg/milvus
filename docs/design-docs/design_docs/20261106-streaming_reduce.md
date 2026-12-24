@@ -114,6 +114,8 @@ Unsupported reranking remains Batch, as does retained-plan requery. Exact gates:
 [QueryScan validation](../../../internal/proxy/dql/query_function_chain.go#L29),
 [Search/Hybrid](../../../internal/proxy/dql/task_search.go#L1678).
 
+For ordinary grouped search, Proxy can request additional candidates on selected QN streams. Each QN resumes its pinned segment iterators until the new quota is met or its sources are exhausted. See [group-by candidate iteration](20261210-qn-groupby-iteration.md).
+
 ### Limits and Verification
 
 The target is Chunk-scale retained child input, not a hard process-memory bound:

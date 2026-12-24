@@ -288,3 +288,50 @@ func TestSQPollShutdownDuringFanout(t *testing.T) {
 		})
 	}
 }
+
+func TestSQPollGroupPageLifetime(t *testing.T) {
+	s := NewSQScheduler(748, metrics.QueryNodeSQScheduler)
+	t.Cleanup(s.Close)
+	h := newPollHandle(t, s)
+	released := make(chan struct{})
+	scan := blockingRead(h.ctx, "search", 1, make(chan int, 1), closedGate())
+	scan.release = func() { close(released) }
+	require.NoError(t, h.submit([]*stageRequest{scan}))
+	receive(t, h.run.done)
+	require.NoError(t, h.run.err)
+	require.Error(t, h.submit([]*stageRequest{scan}))
+
+	// Every successful refill must transfer the same pins through reduce.
+	for range 2 {
+		page := blockingRead(h.ctx, "group_page", 1, make(chan int, 1), closedGate())
+		page.then(func() *stageRequest {
+			return blockingRead(h.ctx, "search_reduce", 1, make(chan int, 1), closedGate())
+		})
+		require.NoError(t, h.resumeGroupPage(page))
+	}
+
+	// A native pull may outlive cancellation of the logical RPC.
+	entered, gate := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(gate) })
+	defer unblock()
+	page := newStageRequest(h.ctx, "group_page", 1)
+	page.visit = func(context.Context, int) error {
+		close(entered)
+		<-gate
+		return nil
+	}
+	done := make(chan error, 1)
+	go func() { done <- h.resumeGroupPage(page) }()
+	receive(t, entered)
+	require.Error(t, h.resumeGroupPage(newStageRequest(h.ctx, "group_page", 1)))
+	h.Close()
+	require.ErrorIs(t, receive(t, done), context.Canceled)
+	select {
+	case <-released:
+		t.Fatal("released group iterators during a physical pull")
+	default:
+	}
+	unblock()
+	receive(t, released)
+	require.ErrorIs(t, h.resumeGroupPage(newStageRequest(h.ctx, "group_page", 1)), context.Canceled)
+}

@@ -714,12 +714,12 @@ func TestOrderedReduceStreamAcceptsLegacyEmptyChunk(t *testing.T) {
 func TestDecodeChunkRejectsMalformedTopks(t *testing.T) {
 	hits := newSearchChunk(2, 1, []testHit{{id: 1, score: 0.9}})
 	hits.ResultData.Topks = nil
-	_, err := decodeChunk(hits, 2, 1)
+	_, err := reduce.DecodeSearchChunk(hits, 2, 1)
 	require.ErrorIs(t, err, merr.ErrServiceInternal)
 
 	empty := newSearchChunk(2, 1)
 	empty.ResultData.Topks = []int64{0}
-	_, err = decodeChunk(empty, 2, 1)
+	_, err = reduce.DecodeSearchChunk(empty, 2, 1)
 	require.ErrorIs(t, err, merr.ErrServiceInternal)
 }
 
