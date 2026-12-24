@@ -486,6 +486,60 @@ TEST(SearchResultExport, SortEqualScoresByPks_WithGroupBy) {
     EXPECT_EQ(std::get<int64_t>(gbv[2][0].value()), 3);
 }
 
+TEST(SearchResultExport, CompactIntegerGroupsFollowTiesAndKeepArrowWidth) {
+    for (const auto type :
+         {DataType::INT8, DataType::INT16, DataType::INT32, DataType::INT64}) {
+        auto schema = std::make_shared<Schema>();
+        auto pk = schema->AddDebugField("pk", DataType::INT64);
+        schema->set_primary_field_id(pk);
+        auto group = schema->AddDebugField("group", type);
+        Plan plan(schema);
+        plan.plan_node_ = std::make_unique<VectorPlanNode>();
+        plan.plan_node_->search_info_.group_by_field_ids_ = {group};
+        SearchResult sr;
+        sr.total_nq_ = 1;
+        sr.unity_topK_ = 3;
+        sr.pk_type_ = DataType::INT64;
+        sr.distances_ = {1.0f, 1.0f, 1.0f};
+        sr.primary_keys_ = {int64_t(30), int64_t(10), int64_t(20)};
+        sr.seg_offsets_ = {30, 10, 20};
+        sr.topk_per_nq_prefix_sum_ = {0, 3};
+        using Keys = std::vector<SearchResult::IntegerGroupKey>;
+        sr.integer_group_by_values_ = Keys{0, -7, std::nullopt};
+        SortEqualScoresByPks(&sr);
+        EXPECT_EQ(*sr.integer_group_by_values_, (Keys{-7, std::nullopt, 0}));
+        EXPECT_EQ(sr.seg_offsets_, (std::vector<int64_t>{10, 20, 30}));
+
+        ArrowSchema schema_out{};
+        ArrowArray array{};
+        int64_t* sizes = nullptr;
+        int64_t chunks = 0;
+        auto status = ExportSearchResultAsArrowRecordBatchWithInputPlan(
+            reinterpret_cast<CSearchResult>(&sr),
+            reinterpret_cast<CSearchPlan>(&plan),
+            nullptr,
+            0,
+            &schema_out,
+            &array,
+            &sizes,
+            &chunks,
+            nullptr);
+        [[maybe_unused]] auto guard = AdoptChunkSizes(sizes);
+        ASSERT_EQ(status.error_code, 0) << status.error_msg;
+        auto batch = ImportExportedRecordBatch(&array, &schema_out);
+        ASSERT_TRUE(batch.ok()) << batch.status().ToString();
+        auto keys = (*batch)->column(3);
+        auto width = type == DataType::INT8    ? 8
+                     : type == DataType::INT16 ? 16
+                     : type == DataType::INT32 ? 32
+                                               : 64;
+        EXPECT_EQ(keys->type()->bit_width(), width);
+        EXPECT_EQ(keys->GetScalar(0).ValueOrDie()->ToString(), "-7");
+        EXPECT_TRUE(keys->IsNull(1));
+        EXPECT_EQ(keys->GetScalar(2).ValueOrDie()->ToString(), "0");
+    }
+}
+
 TEST(SearchResultExport, SortEqualScoresByPks_MultiNQ) {
     SearchResult sr;
     sr.total_nq_ = 2;

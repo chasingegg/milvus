@@ -211,7 +211,7 @@ ReduceHelper::FilterInvalidSearchResults() {
         // not pad with INVALID_SEG_OFFSET and topk_per_nq_prefix_sum_ is
         // populated by the operator. Skip FilterInvalidSearchResult, whose
         // assertion (size == nq * topK) does not hold for group-by layouts.
-        if (!search_result->composite_group_by_values_.has_value()) {
+        if (!search_result->HasGroupByColumns()) {
             FilterInvalidSearchResult(search_result);
         }
         LOG_DEBUG("the size of search result: {}",

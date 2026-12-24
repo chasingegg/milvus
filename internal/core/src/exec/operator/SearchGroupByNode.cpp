@@ -129,10 +129,10 @@ PhySearchGroupByNode::GetOutput() {
         }
         search_result.group_size_ = search_info_.KeptGroupSize();
         AssertInfo(search_result.seg_offsets_.size() ==
-                       search_result.composite_group_by_values_.value().size(),
-                   "Wrong state! search_result composite_group_by_values_ "
+                       search_result.GroupByRowCount(),
+                   "Wrong state! search_result group column "
                    "size:{} is not equal to search_result.seg_offsets.size:{}",
-                   search_result.composite_group_by_values_.value().size(),
+                   search_result.GroupByRowCount(),
                    search_result.seg_offsets_.size());
         if (search_result.element_level_) {
             AssertInfo(search_result.seg_offsets_.size() ==

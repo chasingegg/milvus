@@ -19,7 +19,10 @@
 #include <gtest/gtest.h>
 
 #include "exec/operator/search-groupby/GroupCandidateReader.h"
+#include "query/PlanImpl.h"
+#include "query/PlanNode.h"
 #include "segcore/Utils.h"
+#include "segcore/search_result_export_c.h"
 
 namespace milvus::exec {
 namespace {
@@ -108,6 +111,88 @@ TEST(GroupByPageDemand, ChoosesHotChildPerQueryAndStopsAtQuota) {
     EXPECT_FALSE(
         RequestGroupByPages(results, info, 2, requests.data(), nullptr));
 }
+TEST(GroupByPageDemand, CompactAndEagerKeysShareOneGroupBudget) {
+    SearchInfo info;
+    info.topk_ = 2;
+    info.group_size_ = 1;
+    auto a = FirstPage({10}, {3}, 1, -7);
+    auto b = FirstPage({9}, {2}, 2, -7);
+    a.composite_group_by_values_.reset();
+    a.integer_group_by_values_.emplace(1, -7);
+    std::vector<int64_t> quotas(2);
+    // Two rows but one group. A cold frontier must still be available.
+    EXPECT_TRUE(RequestGroupByPages({&a, &b}, info, 1, quotas.data(), nullptr));
+    a.integer_group_by_values_->front().reset();
+    EXPECT_FALSE(
+        RequestGroupByPages({&a, &b}, info, 1, quotas.data(), nullptr));
+    b.composite_group_by_values_.reset();
+    b.integer_group_by_values_.emplace(1, std::nullopt);
+    EXPECT_TRUE(RequestGroupByPages({&a, &b}, info, 1, quotas.data(), nullptr));
+}
+
+TEST(GroupByPageDemand, RetainsColdChildrenUntilTheFinalWindow) {
+    query::Plan plan(std::make_shared<Schema>());
+    plan.plan_node_ = std::make_unique<query::VectorPlanNode>();
+    plan.plan_node_->search_info_.topk_ = 2;
+    plan.plan_node_->search_info_.group_size_ = 1;
+    auto a = FirstPage({10}, {3}, 1, 1);
+    auto b = FirstPage({9}, {2}, 2, 2);
+    CSearchResult inputs[] = {&a, &b};
+    int64_t quotas[2]{};
+    bool more = false;
+    float frontier = 0;
+    uint8_t expandable = 0;
+    folly::CancellationSource source;
+    for (int64_t target : {1, 2}) {
+        auto status = RequestGroupByWindow(&plan,
+                                           inputs,
+                                           2,
+                                           1,
+                                           true,
+                                           quotas,
+                                           &more,
+                                           target,
+                                           &frontier,
+                                           &expandable,
+                                           &source);
+        ASSERT_EQ(status.error_code, 0) << status.error_msg;
+        EXPECT_FALSE(more);
+        if (target == 1) {
+            EXPECT_EQ(expandable, 1);
+            EXPECT_EQ(frontier, 3);
+        }
+        for (const auto* child : {&a, &b}) {
+            EXPECT_EQ(child->group_by_iterator_ != nullptr, target == 1);
+            EXPECT_EQ(child->GroupByRowCount(), 1);
+        }
+    }
+}
+
+TEST(GroupByPageDemand, TerminalReleaseKeepsAlignedRows) {
+    auto result = FirstPage({10}, {3}, 1, 5);
+    auto pin = std::make_shared<int>(1);
+    result.resource_pins_.push_back(pin);
+    result.vector_search_filter_owner_ = pin;
+    result.vector_iterators_.emplace(1);
+    result.element_iterators_.emplace(1);
+    result.chunk_buffers_.push_back(std::make_unique<uint8_t[]>(64));
+    result.iterator_op_context_ =
+        std::make_shared<OpContext>(folly::CancellationToken{});
+    ReleaseGroupByIterators(result);
+    ReleaseGroupByIterators(result);
+    EXPECT_EQ(pin.use_count(), 1);
+    EXPECT_FALSE(result.group_by_iterator_);
+    EXPECT_FALSE(result.vector_iterators_);
+    EXPECT_FALSE(result.element_iterators_);
+    EXPECT_FALSE(result.iterator_op_context_);
+    EXPECT_TRUE(result.chunk_buffers_.empty());
+    EXPECT_EQ(result.GroupByRowCount(), 1);
+    EXPECT_EQ(std::get<int64_t>(result.primary_keys_.at(0)), 1);
+    EXPECT_EQ(result.seg_offsets_, (std::vector<int64_t>{0}));
+    EXPECT_EQ(result.distances_, (std::vector<float>{10}));
+    EXPECT_EQ(result.topk_per_nq_prefix_sum_, (std::vector<size_t>{0, 1}));
+}
+
 TEST(GroupByPageDemand, ShortResultPrioritizesEarlierFrontiers) {
     auto a = FirstPage({10}, {9}, 1, 1);
     auto b = FirstPage({6}, {5}, 2, 2);

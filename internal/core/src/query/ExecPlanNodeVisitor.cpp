@@ -603,7 +603,9 @@ ExecPlanNodeVisitor::visit(VectorPlanNode& node) {
         node.plan_options_.feature_recorder->Merge(
             search_result_opt_->scan_feature_bits_);
     }
-    search_result_opt_->iterator_op_context_ = std::move(retained_context);
+    if (search_result_opt_->group_by_iterator_) {
+        search_result_opt_->iterator_op_context_ = std::move(retained_context);
+    }
     search_result_opt_->read_snapshot_ = query_context->get_read_snapshot();
     search_result_opt_->search_storage_cost_.scanned_remote_bytes =
         op_context.storage_usage.scanned_cold_bytes.load();

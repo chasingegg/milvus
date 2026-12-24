@@ -414,13 +414,31 @@ struct SearchResult {
     // first fill data during search, and then update data after reducing search results
     std::vector<float> distances_;
     std::vector<int64_t> seg_offsets_;
+    // A grouped result owns exactly one aligned key column. A single
+    // integer key need not pay for four inline variants per candidate.
+    using IntegerGroupKey = std::optional<int64_t>;
+    std::optional<std::vector<IntegerGroupKey>> integer_group_by_values_;
     std::optional<std::vector<CompositeGroupKey>> composite_group_by_values_;
     std::optional<int64_t> group_size_;
 
     bool
+    HasGroupByColumns() const {
+        return integer_group_by_values_.has_value() ||
+               composite_group_by_values_.has_value();
+    }
+
+    size_t
+    GroupByRowCount() const {
+        if (integer_group_by_values_) {
+            return integer_group_by_values_->size();
+        }
+        return composite_group_by_values_ ? composite_group_by_values_->size()
+                                          : 0;
+    }
+
+    bool
     HasGroupBy() const {
-        return composite_group_by_values_.has_value() &&
-               !composite_group_by_values_->empty();
+        return GroupByRowCount() != 0;
     }
 
     // first fill data during fillPrimaryKey, and then update data after reducing search results

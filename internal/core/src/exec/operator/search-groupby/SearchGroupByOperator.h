@@ -427,11 +427,10 @@ GetDataGetter(milvus::OpContext* op_ctx,
     }
 }
 
-// GroupByMap for CompositeGroupKey
-struct CompositeGroupByMap {
+template <typename Key, typename Hash = std::hash<Key>>
+struct GroupByKeyMap {
  private:
-    std::unordered_map<CompositeGroupKey, int, CompositeGroupKeyHash>
-        group_map_{};
+    std::unordered_map<Key, int, Hash> group_map_{};
     int group_capacity_{0};
     // Entities a strict search fills each group to.
     int group_size_{0};
@@ -441,10 +440,10 @@ struct CompositeGroupByMap {
     bool strict_group_size_{false};
 
  public:
-    CompositeGroupByMap(int group_capacity,
-                        int group_size,
-                        bool strict_group_size = false,
-                        int kept_group_size = 0)
+    GroupByKeyMap(int group_capacity,
+                  int group_size,
+                  bool strict_group_size = false,
+                  int kept_group_size = 0)
         : group_capacity_(group_capacity),
           group_size_(group_size),
           kept_group_size_(std::max(group_size, kept_group_size)),
@@ -467,7 +466,7 @@ struct CompositeGroupByMap {
     }
 
     bool
-    Push(const CompositeGroupKey& key) {
+    Push(const Key& key) {
         auto [it, inserted] = group_map_.try_emplace(key, 0);
         if (inserted) {
             if (static_cast<int>(group_map_.size()) > group_capacity_) {
@@ -485,6 +484,9 @@ struct CompositeGroupByMap {
         return true;
     }
 };
+
+using CompositeGroupByMap =
+    GroupByKeyMap<CompositeGroupKey, CompositeGroupKeyHash>;
 
 // Multi-field DataGetter that reads multiple fields and builds CompositeGroupKey
 class MultiFieldDataGetter {

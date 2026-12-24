@@ -8,6 +8,40 @@
 
 [The design and measurements](../../docs/design-docs/design_docs/20261210-qn-groupby-iteration.md) describe the two modes, query placement and recall definition.
 
+## Top100K worker memory on 10M vectors
+
+Compare the PR at [dbd4cb6f19](https://github.com/chasingegg/milvus/commit/dbd4cb6f190e9794258d4c8f22bd46c293491717) with the compact-cursor change. [Per-request times and result fingerprints](qn-latency-10m.csv) and [per-burst memory samples](qn-memory-10m.csv) cover a single QueryView worker. These measurements are separate from the eight-worker runs below.
+
+| In flight | Version | Peak allocated Δ (MiB) | Peak anonymous RSS Δ (MiB) | Held at 12,500 / 84,375 (MiB) | p50 / p95 (ms) | Group / PK recall |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | before | 979.7 | 787.5 | 695.0 / 944.0 | 1,022.8 / 1,062.9 | 100% / 100% |
+| 1 | after | 681.7 | 452.0 | 594.1 / 647.5 | 936.8 / 963.2 | 100% / 100% |
+| 8 | before | 7,819.1 | 5,865.0 | 5,561.9 / 7,562.5 | 2,152.4 / 3,192.1 | 100% / 100% |
+| 8 | after | 5,404.7 | 3,357.6 | 4,776.4 / 5,211.3 | 2,058.3 / 3,097.8 | 100% / 100% |
+| 16 | before | 15,369.9 | 11,170.8 | 11,109.4 / 15,041.9 | 3,538.6 / 5,823.7 | 100% / 100% |
+| 16 | after | 10,650.2 | 6,465.5 | 9,577.8 / 10,404.1 | 3,342.8 / 5,551.6 | 100% / 100% |
+
+At concurrency 16 the median peak fell by 4.6 GiB per worker. A large share of temporary memory is still live at the first window. These changes leave the ANN state of expandable segments and the existing refill policy in place. Across all 78 paired timed requests and 75 paired memory-run results, ordered IDs and scores matched byte for byte. Per-window reduction input row counts also matched across versions in the instrumented runs.
+
+### Workload and reference
+
+- Read the 768-dimensional float32 `emb` column of `train-00-of-100.parquet` through `train-09-of-100.parquet` in file order. Assign each row its zero-based ordinal as the INT64 primary key. The synthetic INT32 group is `pk % 2500000`, so each group has four members on four different segments.
+- Split 10,000,000 rows into 128 contiguous sealed segments of 78,125 rows. Both builds reused the same loaded IVF_FLAT indexes with one list and one probe. Search with squared L2, NQ 1, group size 1, K 100,000 and no projected fields.
+- Use rows 137, 298, 266, 763, 740 and 857 from `test.fbin`. For each query, compute all ten million squared distances by summing float32 coordinate differences squared. Keep the minimum for each group and take the first 100,000 groups ordered by distance then group ID. Compare both group IDs and winning primary keys with that reference. The busiest segment contributed 839 to 866 of the reference winners across queries. This workload keeps many segments active.
+- Compare full ordered INT64 ID and float32 score buffers byte for byte between versions. The CSV stores a SHA-256 digest over those two concatenated little-endian buffers. It also records the number of groups, group hits and winning PK hits against the reference. Each recall denominator is 100,000. The two CSV files use the same version labels as the table.
+
+### Worker measurement boundaries
+
+One ARM64 host with 16 CPUs and 123 GiB of RAM ran a Go test process with GOMAXPROCS 4, one OpenMP thread per operation and GCC 12 release segcore. The Go harness used `-tags dynamic,test -gcflags="all=-N -l" -count=1`. The same worker binary loaded each version of the native library. A stream adapter called `SearchOnViewStream`, acknowledged frames, and requested 12,500, 84,375 and 100,000 groups. This exercises SQ scheduling, local candidate expansion, Arrow reduction and delta encoding. It excludes SDK, discovery, network, live Proxy decisions, index loading and writing the observed output. The final ordered result is captured at the encoder input.
+
+The default one-second queue wait budget rejected work in an eight-request burst on both versions. These failed probes are excluded. To measure completed requests, both test processes used `queryNode.scheduler.maxQueueWait=120s`. No scheduler setting or quota policy changed in the product.
+
+One warm-up preceded the observations in each process. Measure time separately from memory, with no forced collection, barrier between requests or polling during timed execution. Start all requests in a burst together and record completion from the common start, including queueing. Run the six queries once serially. For each concurrency level above one, run three bursts with query index `(slot + repeat - 1) % 6` (zero-based slot, one-based repeat). Use linear interpolation for percentiles. The 1 and 8 request cases ran baseline first. The 16 request case ran the new build first. These small samples describe this run only.
+
+For each memory trial, collect garbage and purge unused allocator pages before measuring a warmed, idle baseline. Sample jemalloc `stats.allocated`, Go heap object bytes and Linux `RssAnon` on a 2 ms timer and at phase boundaries. Take the maximum increase of the simultaneous native and Go sum through completion. The two component peaks can occur at different times. Report the median of three trials. The anonymous RSS delta is separate and depends on reuse of resident pages. No metric includes the idle baseline of approximately 30,000 MiB in its delta.
+
+For the two intermediate windows, wait for all streams, run Go GC twice and sample after 25 ms. Record the sum of rows entering reduction across streams for each quota. After close, sample again after two GCs and 75 ms, then purge unused pages and sample once more. Background allocations and releases can yield a small negative delta. These pauses occur only during the memory runs. A separate eight-request cancellation at the first window checked that all handlers returned cancellation errors.
+
 ## Ordered window merge rerun
 
 [runs-ordered-merge.csv](runs-ordered-merge.csv) contains 420 measured requests. The [data layout](#data-layout) and [measurement boundaries](#measurement-boundaries) below also apply here. Both layouts use the same six vectors as the earlier experiment. Each query ran once per mode to warm up and five times per mode for timing. We issued one request at a time. The seven modes rotated by one position per vector and per repeat. Each P50 and P95 uses 30 requests and linear interpolation. The 30 observations include repeated measurements of six queries.

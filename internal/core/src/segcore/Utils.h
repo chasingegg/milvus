@@ -325,7 +325,7 @@ GetEffectiveSearchTopk(const SearchInfo& search_info) {
 // but with undefined PK order within equal-score runs; the Go reduce path
 // requires a deterministic order so PK dedup picks the same row across runs.
 // Permutes primary_keys_, seg_offsets_, and (if present) element_indices_ and
-// composite_group_by_values_ using in-place cycles. distances_ remain
+// the active group key column using in-place cycles. distances_ remain
 // unchanged because each run contains only equal scores.
 void
 SortEqualScoresByPks(SearchResult* search_result);

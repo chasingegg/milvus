@@ -36,6 +36,31 @@ for every vector. ANN output order can be approximate, so the next score is a
 scheduling hint. A later page could contain a better candidate. Early stopping
 prioritizes filling the result and can change recall relative to eager search.
 
+### Memory held between pulls
+
+The worker stores accepted offsets, scores, group keys and optional element
+indices in the aligned search result. A cursor retains membership counts,
+the next candidate and, for strict completion, the accepted phase-one prefix
+needed for replay. It assembles temporary row references during expansion
+and discards them before returning. Prior scores are already normalized
+by the segment search, so the cursor restores raw distances before sorting
+the old and new rows together.
+
+A single INT8, INT16, INT32 or INT64 group field uses a nullable integer in
+both the group table and result column. Arrow export restores the schema's
+integer width. Composite keys, strings and JSON paths retain the general
+representation. Both representations follow the same permutations as PKs
+when scores tie.
+
+When a query cannot advance, its ANN iterator, count table and replay prefix
+can be released. Shared filters, buffers and index pins live until the last
+query on that segment finishes or the worker completes its final window.
+A cold segment that can still contribute to a larger quota remains live.
+The read lease, snapshot and materialized rows stay available for field
+retrieval and export. This changes neither the quota calculation nor the
+conditions for accepting a candidate. Many live ANN iterators can still
+dominate a large request's working set.
+
 ## Distributed reduction
 
 For ordinary grouped ANN with K greater than one, the SDK sends one search request. Proxy opens one bidirectional stream per work-node selection and shares the requested K across vchannels and workers. Each eligible QN divides its initial quota among the selected segments. The worker keeps its original plan, MVCC view, pinned segments and native ANN state until its RPC ends. The read scheduler releases the initial task slot while the worker waits for demand.

@@ -1835,7 +1835,7 @@ bulk_script_field_data(
 // sortEqualScoresOneNQ sorts an equal-score run within [nq_begin, nq_end) by
 // PK ASC (and element_index ASC when element_level_ is set), using in-place
 // cyclic permutation. Handles optional element_indices_ and
-// composite_group_by_values_ fields.
+// the active group key column fields.
 static void
 sortEqualScoresOneNQ(size_t nq_begin,
                      size_t nq_end,
@@ -1861,7 +1861,9 @@ sortEqualScoresOneNQ(size_t nq_begin,
             const bool has_element_level =
                 search_result->element_level_ &&
                 !search_result->element_indices_.empty();
-            const bool has_group_by = search_result->HasGroupBy();
+            const bool has_group_by =
+                search_result->composite_group_by_values_.has_value();
+            auto& integers = search_result->integer_group_by_values_;
 
             std::sort(
                 indices.begin(),
@@ -1894,6 +1896,10 @@ sortEqualScoresOneNQ(size_t nq_begin,
                     has_element_level
                         ? search_result->element_indices_[start + i]
                         : -1;
+                SearchResult::IntegerGroupKey temp_integer;
+                if (integers) {
+                    temp_integer = (*integers)[start + i];
+                }
                 CompositeGroupKey temp_group_by_val;
                 if (has_group_by) {
                     temp_group_by_val =
@@ -1912,6 +1918,9 @@ sortEqualScoresOneNQ(size_t nq_begin,
                         search_result->element_indices_[start + curr] =
                             search_result->element_indices_[start + next];
                     }
+                    if (integers) {
+                        (*integers)[start + curr] = (*integers)[start + next];
+                    }
                     if (has_group_by) {
                         search_result->composite_group_by_values_
                             .value()[start + curr] =
@@ -1927,6 +1936,9 @@ sortEqualScoresOneNQ(size_t nq_begin,
                 if (has_element_level) {
                     search_result->element_indices_[start + curr] =
                         temp_elem_idx;
+                }
+                if (integers) {
+                    (*integers)[start + curr] = temp_integer;
                 }
                 if (has_group_by) {
                     search_result->composite_group_by_values_

@@ -32,6 +32,11 @@ class SegmentReadSnapshot;
 
 namespace milvus::exec {
 
+// Release only iterator-owned state. Result columns and the segment read
+// lease/snapshot are still needed by reduction, export and field retrieval.
+void
+ReleaseGroupByIterators(SearchResult& result);
+
 void
 InitializeAdaptiveGroupBy(SearchResult& result,
                           const SearchInfo& info,

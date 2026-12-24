@@ -308,6 +308,39 @@ BuildEmptyBatch(milvus::query::Plan* plan,
     return arrow::RecordBatch::Make(arrow::schema(fields), 0, arrays);
 }
 
+template <typename Builder>
+arrow::Result<std::shared_ptr<arrow::Array>>
+BuildIntegerGroupArray(const std::vector<SearchResult::IntegerGroupKey>& keys) {
+    Builder builder;
+    ARROW_RETURN_NOT_OK(builder.Reserve(keys.size()));
+    for (const auto& key : keys) {
+        if (key) {
+            builder.UnsafeAppend(*key);
+        } else {
+            builder.UnsafeAppendNull();
+        }
+    }
+    return builder.Finish();
+}
+
+arrow::Result<std::shared_ptr<arrow::Array>>
+BuildIntegerGroupArray(const std::vector<SearchResult::IntegerGroupKey>& keys,
+                       milvus::DataType type) {
+    switch (type) {
+        case milvus::DataType::INT8:
+            return BuildIntegerGroupArray<arrow::Int8Builder>(keys);
+        case milvus::DataType::INT16:
+            return BuildIntegerGroupArray<arrow::Int16Builder>(keys);
+        case milvus::DataType::INT32:
+            return BuildIntegerGroupArray<arrow::Int32Builder>(keys);
+        case milvus::DataType::INT64:
+            return BuildIntegerGroupArray<arrow::Int64Builder>(keys);
+        default:
+            ThrowInfo(milvus::UnexpectedError,
+                      "integer group column has incompatible field type");
+    }
+}
+
 // Build the $group_by Arrow array from SearchResult::composite_group_by_values_,
 // dispatching on the resolved element type. Each entry in `values` is an
 // std::optional<std::variant<monostate, ints..., bool, string>>; entries that
@@ -436,35 +469,40 @@ BuildSearchResultBatch(
     // so the column schema stays consistent across empty and non-empty batches.
     auto group_by_infos = ResolveGroupByArrowInfos(plan);
     if (!group_by_infos.empty()) {
-        AssertInfo(search_result->composite_group_by_values_.has_value(),
-                   "plan has group_by_field_ids but SearchResult is missing "
-                   "composite_group_by_values_");
-        auto& composite = search_result->composite_group_by_values_.value();
-        AssertInfo(
-            composite.size() == total_valid,
-            "composite_group_by_values_ size {} does not match seg_offsets_ "
-            "size {}",
-            composite.size(),
-            total_valid);
-        for (const auto& key : composite) {
-            AssertInfo(key.Size() == group_by_infos.size(),
-                       "group_by value count {} does not match group_by field "
-                       "count {}",
-                       key.Size(),
-                       group_by_infos.size());
+        AssertInfo(search_result->HasGroupByColumns() &&
+                       search_result->GroupByRowCount() == total_valid,
+                   "missing or misaligned group-by column");
+        const auto& integers = search_result->integer_group_by_values_;
+        if (integers) {
+            AssertInfo(group_by_infos.size() == 1,
+                       "expected a single integer group-by field");
         }
-
         for (size_t field_idx = 0; field_idx < group_by_infos.size();
              ++field_idx) {
             const auto& group_by_info = group_by_infos[field_idx];
-            std::vector<milvus::GroupByValueType> field_values;
-            field_values.reserve(composite.size());
-            for (const auto& key : composite) {
-                field_values.push_back(key[field_idx]);
+            std::shared_ptr<arrow::Array> gb_arr;
+            if (integers) {
+                ARROW_ASSIGN_OR_RAISE(
+                    gb_arr,
+                    BuildIntegerGroupArray(*integers,
+                                           group_by_info.milvus_type));
+            } else {
+                const auto& composite =
+                    *search_result->composite_group_by_values_;
+                std::vector<milvus::GroupByValueType> field_values;
+                field_values.reserve(composite.size());
+                for (const auto& key : composite) {
+                    AssertInfo(key.Size() == group_by_infos.size(),
+                               "group_by value count {} does not match "
+                               "group_by field count {}",
+                               key.Size(),
+                               group_by_infos.size());
+                    field_values.push_back(key[field_idx]);
+                }
+                ARROW_ASSIGN_OR_RAISE(
+                    gb_arr,
+                    BuildGroupByArray(field_values, group_by_info.milvus_type));
             }
-            ARROW_ASSIGN_OR_RAISE(
-                auto gb_arr,
-                BuildGroupByArray(field_values, group_by_info.milvus_type));
             fields.push_back(
                 MilvusField(GroupByColumnName(group_by_info.field_id),
                             group_by_info.arrow_type,
@@ -1570,8 +1608,7 @@ SplitSearchResultByNQ(CSearchResult input,
                        "invalid variable-width NQ result");
         }
         AssertInfo(
-            (!src.composite_group_by_values_ ||
-             src.composite_group_by_values_->size() == size) &&
+            (!src.HasGroupByColumns() || src.GroupByRowCount() == size) &&
                 (!src.element_level_ || src.element_indices_.size() == size),
             "invalid group or element columns");
         auto row = [&](int64_t nq) -> size_t {
@@ -1604,6 +1641,11 @@ SplitSearchResultByNQ(CSearchResult input,
             }
             offset += nqs[i];
             auto end = row(offset);
+            if (src.integer_group_by_values_) {
+                const auto& keys = *src.integer_group_by_values_;
+                part->integer_group_by_values_.emplace(keys.begin() + begin,
+                                                       keys.begin() + end);
+            }
             if (src.composite_group_by_values_) {
                 const auto& keys = *src.composite_group_by_values_;
                 part->composite_group_by_values_.emplace(keys.begin() + begin,
@@ -1655,7 +1697,7 @@ GetSearchResultMetadata(CSearchResult c_search_result,
                         int64_t* scanned_total_bytes) {
     try {
         auto search_result = static_cast<SearchResult*>(c_search_result);
-        *has_group_by = search_result->composite_group_by_values_.has_value();
+        *has_group_by = search_result->HasGroupByColumns();
         *group_size = search_result->group_size_.value_or(0);
         *scanned_remote_bytes =
             search_result->search_storage_cost_.scanned_remote_bytes;
@@ -1855,13 +1897,12 @@ RequestGroupByWindow(CSearchPlan c_plan,
                 }
             }
         }
-        if (!*more && target == 0) {
+        // No later quota can exceed the request's topK. At a partial
+        // window, cold segments must remain available to a later pull.
+        if (!*more &&
+            (target == 0 || target >= plan.plan_node_->search_info_.topk_)) {
             for (auto* result : inputs) {
-                if (result->group_by_iterator_) {
-                    result->group_by_iterator_.reset();
-                    result->vector_iterators_.reset();
-                    result->ClearVectorSearchProvider();
-                }
+                milvus::exec::ReleaseGroupByIterators(*result);
             }
         }
         return milvus::SuccessCStatus();

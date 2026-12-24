@@ -166,7 +166,7 @@ ReadGroupByPage(CSearchPlan plan,
 // Read post-search metadata from a SearchResult in a single CGO call.
 // All four outputs are populated unconditionally:
 //   - has_group_by: true when the plan enabled group-by and the
-//     SearchGroupByNode populated composite_group_by_values_ in parallel with
+//     SearchGroupByNode populated a group key column in parallel with
 //     seg_offsets_/distances_
 //   - group_size: the configured per-group cap (0 when group-by is disabled)
 //   - scanned_remote_bytes / scanned_total_bytes: storage cost accumulated by

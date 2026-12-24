@@ -34,13 +34,42 @@
 namespace milvus::exec {
 namespace {
 
-struct GroupCandidate {
-    int64_t offset;
-    float distance;
-    // Unordered map keys stay at stable addresses across inserts and rehashes.
-    const CompositeGroupKey* key;
-    int32_t element_index = -1;
-};
+using IntegerKey = SearchResult::IntegerGroupKey;
+
+bool
+UseIntegerKey(const SearchInfo& info,
+              const segcore::SegmentInternalInterface& segment) {
+    if (info.group_by_field_ids_.size() != 1) {
+        return false;
+    }
+    switch (segment.GetFieldDataType(info.group_by_field_ids_.front())) {
+        case DataType::INT8:
+        case DataType::INT16:
+        case DataType::INT32:
+        case DataType::INT64:
+            return true;
+        default:
+            return false;
+    }
+}
+
+IntegerKey
+IntegerValue(const CompositeGroupKey& key) {
+    const auto& value = key[0];
+    if (!value || std::holds_alternative<std::monostate>(*value)) {
+        return std::nullopt;
+    }
+    return std::visit(
+        [](const auto& v) -> int64_t {
+            if constexpr (std::is_integral_v<std::decay_t<decltype(v)>>) {
+                return v;
+            } else {
+                ThrowInfo(UnexpectedError,
+                          "non-integer value in integer group column");
+            }
+        },
+        *value);
+}
 
 int64_t
 StrictPhaseOneBudget(const SearchInfo& info,
@@ -105,7 +134,35 @@ class ReplayGroupCandidates final : public VectorIterator {
     OpContext* context_;
 };
 
+template <typename Key, typename Hash = std::hash<Key>>
 class AdaptiveGroupByIterator final : public GroupBySearchIterator {
+    // Only used while assembling a page. Between pulls SearchResult owns
+    // the rows, and the cursor owns just the counts and continuation state.
+    struct GroupCandidate {
+        int64_t offset;
+        float distance;
+        const Key* key;
+        int32_t element_index;
+    };
+
+    static auto&
+    GroupKeys(SearchResult& result) {
+        if constexpr (std::is_same_v<Key, IntegerKey>) {
+            return result.integer_group_by_values_;
+        } else {
+            return result.composite_group_by_values_;
+        }
+    }
+
+    static decltype(auto)
+    Value(const CompositeGroupKey& key) {
+        if constexpr (std::is_same_v<Key, IntegerKey>) {
+            return IntegerValue(key);
+        } else {
+            return (key);
+        }
+    }
+
  public:
     AdaptiveGroupByIterator(const SearchInfo& info,
                             int64_t num_queries,
@@ -125,7 +182,8 @@ class AdaptiveGroupByIterator final : public GroupBySearchIterator {
 
     int64_t
     GroupCount(int64_t query) const override {
-        return queries_.at(query).counts.size();
+        const auto& state = queries_.at(query);
+        return state.finished_groups.value_or(state.counts.size());
     }
 
     bool
@@ -171,7 +229,27 @@ class AdaptiveGroupByIterator final : public GroupBySearchIterator {
         const bool strict = info_.strict_group_size_ && info_.group_size_ > 1;
         const auto phase1_budget =
             StrictPhaseOneBudget(info_, queries_.size(), segment_);
+        // Completed queries may share a result with other queries that
+        // still advance. Rebuild their rows from the aligned output too.
+        auto previous = std::move(GroupKeys(result));
+        std::vector<std::vector<GroupCandidate>> pages(queries_.size());
         for (size_t query = 0; query < queries_.size(); ++query) {
+            auto& rows = pages[query];
+            if (previous) {
+                const auto begin = result.topk_per_nq_prefix_sum_[query];
+                const auto end = result.topk_per_nq_prefix_sum_[query + 1];
+                rows.reserve(end - begin);
+                for (size_t i = begin; i < end; ++i) {
+                    // Continuations read scores normalized by the initial
+                    // segment search. Sort raw distances in both phases.
+                    rows.push_back({result.seg_offsets_[i],
+                                    sign * result.distances_[i],
+                                    &(*previous)[i],
+                                    info_.element_level()
+                                        ? result.element_indices_[i]
+                                        : -1});
+                }
+            }
             auto& state = queries_[query];
             const auto limit = std::min(limits[query], info_.topk_);
             if (limit <= GroupCount(query) || !CanExpand(query)) {
@@ -179,7 +257,7 @@ class AdaptiveGroupByIterator final : public GroupBySearchIterator {
             }
             const auto capacity = std::min(limit, result.total_data_cnt_);
             state.counts.reserve(capacity);
-            state.rows.reserve(capacity);
+            rows.reserve(capacity);
             const auto& iterator = result.vector_iterators_->at(query);
             std::optional<GroupCandidateReader> reader;
             if (info_.group_by_iterator_prefetch_ && normalize_scores) {
@@ -238,10 +316,10 @@ class AdaptiveGroupByIterator final : public GroupBySearchIterator {
                     element_index = row.element_index;
                 }
                 getter_->GetInto(offset, key);
-                auto group = state.counts.try_emplace(key, 0).first;
+                auto group = state.counts.try_emplace(Value(key), 0).first;
                 if (group->second < info_.KeptGroupSize()) {
                     ++group->second;
-                    state.rows.push_back(
+                    rows.push_back(
                         {offset, distance, &group->first, element_index});
                     if (strict) {
                         state.strict_prefix.push_back(*candidate);
@@ -252,7 +330,7 @@ class AdaptiveGroupByIterator final : public GroupBySearchIterator {
                 (GroupCount(query) == info_.topk_ ||
                  (phase1_budget > 0 &&
                   state.phase1_candidates == phase1_budget))) {
-                CompleteStrictGroups(result, query, op_context);
+                CompleteStrictGroups(result, query, op_context, rows);
             }
             if (GroupCount(query) < info_.topk_ && !state.exhausted &&
                 !state.strict_complete && !state.pending) {
@@ -264,29 +342,25 @@ class AdaptiveGroupByIterator final : public GroupBySearchIterator {
                 }
                 return left.offset < right.offset;
             };
-            if (!std::is_sorted(state.rows.begin(), state.rows.end(), closer)) {
-                std::sort(state.rows.begin(), state.rows.end(), closer);
+            if (!std::is_sorted(rows.begin(), rows.end(), closer)) {
+                std::sort(rows.begin(), rows.end(), closer);
             }
         }
         result.seg_offsets_.clear();
         result.distances_.clear();
         result.primary_keys_.clear();
         result.element_indices_.clear();
-        if (!result.composite_group_by_values_) {
-            result.composite_group_by_values_.emplace();
-        }
-        auto& group_keys = *result.composite_group_by_values_;
-        group_keys.clear();
+        auto& group_keys = GroupKeys(result).emplace();
         size_t row_count = 0;
-        for (const auto& state : queries_) {
-            row_count += state.rows.size();
+        for (const auto& rows : pages) {
+            row_count += rows.size();
         }
         group_keys.reserve(row_count);
         result.seg_offsets_.reserve(row_count);
         result.distances_.reserve(row_count);
         result.topk_per_nq_prefix_sum_ = {0};
-        for (const auto& state : queries_) {
-            for (const auto& row : state.rows) {
+        for (size_t query = 0; query < pages.size(); ++query) {
+            for (const auto& row : pages[query]) {
                 result.seg_offsets_.push_back(row.offset);
                 result.distances_.push_back(
                     normalize_scores ? sign * row.distance : row.distance);
@@ -297,6 +371,15 @@ class AdaptiveGroupByIterator final : public GroupBySearchIterator {
             }
             result.topk_per_nq_prefix_sum_.push_back(
                 result.seg_offsets_.size());
+            // No reader or row references remain for this query. A sibling
+            // may still need shared filter pins and the scalar getter.
+            if (!CanExpand(query)) {
+                auto& state = queries_[query];
+                state.finished_groups = GroupCount(query);
+                decltype(state.counts){}.swap(state.counts);
+                decltype(state.strict_prefix){}.swap(state.strict_prefix);
+                result.vector_iterators_->at(query).reset();
+            }
         }
         result.unity_topK_ = info_.topk_;
         result.group_size_ = info_.KeptGroupSize();
@@ -305,9 +388,8 @@ class AdaptiveGroupByIterator final : public GroupBySearchIterator {
 
  private:
     struct QueryState {
-        std::unordered_map<CompositeGroupKey, int64_t, CompositeGroupKeyHash>
-            counts;
-        std::vector<GroupCandidate> rows;
+        std::unordered_map<Key, int64_t, Hash> counts;
+        std::optional<int64_t> finished_groups;
         std::optional<std::pair<int64_t, float>> pending;
         bool exhausted = false;
         bool strict_complete = false;
@@ -319,7 +401,8 @@ class AdaptiveGroupByIterator final : public GroupBySearchIterator {
     void
     CompleteStrictGroups(SearchResult& result,
                          size_t query,
-                         OpContext* op_context) {
+                         OpContext* op_context,
+                         std::vector<GroupCandidate>& rows) {
         auto& state = queries_[query];
         auto completion_info = info_;
         // Phase one already enforced the original request's candidate budget.
@@ -359,16 +442,15 @@ class AdaptiveGroupByIterator final : public GroupBySearchIterator {
                       &result,
                       snapshot_,
                       use_json_stats_);
-        state.rows.clear();
+        rows.clear();
         state.counts.clear();
         for (size_t i = 0; i < offsets.size(); ++i) {
-            auto group =
-                state.counts.try_emplace(std::move(groups[i]), 0).first;
+            auto group = state.counts.try_emplace(Value(groups[i]), 0).first;
             ++group->second;
-            state.rows.push_back({offsets[i],
-                                  distances[i],
-                                  &group->first,
-                                  info_.element_level() ? elements[i] : -1});
+            rows.push_back({offsets[i],
+                            distances[i],
+                            &group->first,
+                            info_.element_level() ? elements[i] : -1});
         }
         state.strict_complete = true;
     }
@@ -487,7 +569,7 @@ GroupByContinuation(const std::vector<SearchResult*>& results,
             continue;
         }
         AssertInfo(
-            result->composite_group_by_values_.has_value() &&
+            result->HasGroupByColumns() &&
                 result->primary_keys_.size() == result->seg_offsets_.size(),
             "adaptive group-by requires grouped results with primary keys");
         const auto row = result->topk_per_nq_prefix_sum_.at(query);
@@ -497,7 +579,23 @@ GroupByContinuation(const std::vector<SearchResult*>& results,
     }
     std::unordered_set<PkType> accepted_pks;
     std::unordered_map<PkType, std::unordered_set<int32_t>> accepted_elements;
-    CompositeGroupByMap groups(topk, group_size, true);
+    // A window can also contain an eager child. Normalize its single
+    // integer key when comparing it with compact cursor results.
+    const bool compact =
+        std::any_of(results.begin(), results.end(), [](const auto* r) {
+            return r->integer_group_by_values_.has_value();
+        });
+    GroupByKeyMap<IntegerKey> integers(compact ? topk : 0, group_size, true);
+    CompositeGroupByMap groups(compact ? 0 : topk, group_size, true);
+    auto accept_group = [&](const SearchResult& r, size_t row) {
+        if (!compact) {
+            return groups.Push(r.composite_group_by_values_->at(row));
+        }
+        return integers.Push(
+            r.integer_group_by_values_
+                ? r.integer_group_by_values_->at(row)
+                : IntegerValue(r.composite_group_by_values_->at(row)));
+    };
     // Once a frontier is reached we need another page. Look ahead by one
     // segment's fair share to find peers at similar ranks, then pull them
     // together. Scanning every weaker child here makes cold segments advance
@@ -523,16 +621,15 @@ GroupByContinuation(const std::vector<SearchResult*>& results,
         const bool duplicate = candidate.result->element_level_
                                    ? accepted_elements[pk].count(element) != 0
                                    : accepted_pks.count(pk) != 0;
-        if (!duplicate &&
-            groups.Push(candidate.result->composite_group_by_values_->at(
-                candidate.row))) {
+        if (!duplicate && accept_group(*candidate.result, candidate.row)) {
             if (candidate.result->element_level_) {
                 accepted_elements[pk].insert(element);
             } else {
                 accepted_pks.insert(pk);
             }
             ++accepted;
-            if (groups.IsGroupResEnough() ||
+            if ((compact ? integers.IsGroupResEnough()
+                         : groups.IsGroupResEnough()) ||
                 (stop_after && accepted >= *stop_after)) {
                 // Recheck the cutoff after these children have advanced.
                 return needs_expansion;
@@ -586,7 +683,33 @@ FillPagePrimaryKeys(SearchResult& result,
     }
 }
 
+void
+ReleaseIfComplete(SearchResult& result) {
+    for (int64_t q = 0; q < result.total_nq_; ++q) {
+        if (result.group_by_iterator_->CanExpand(q)) {
+            return;
+        }
+    }
+    ReleaseGroupByIterators(result);
+}
+
 }  // namespace
+
+void
+ReleaseGroupByIterators(SearchResult& result) {
+    if (!result.group_by_iterator_) {
+        return;
+    }
+    result.group_by_iterator_.reset();
+    result.vector_iterators_.reset();
+    result.element_iterators_.reset();
+    result.ClearVectorSearchProvider();
+    result.pinned_bitsets_.clear();
+    result.chunk_buffers_.clear();
+    result.resource_pins_.clear();
+    result.growing_index_pin_.reset();
+    result.iterator_op_context_.reset();
+}
 
 void
 InitializeAdaptiveGroupBy(SearchResult& result,
@@ -620,20 +743,30 @@ InitializeAdaptiveGroupBy(SearchResult& result,
                                                info.strict_cast_,
                                                snapshot,
                                                use_json_stats);
-    result.group_by_iterator_ =
-        std::make_shared<AdaptiveGroupByIterator>(info,
-                                                  result.total_nq_,
-                                                  std::move(scalar_context),
-                                                  std::move(getter),
-                                                  segment,
-                                                  snapshot,
-                                                  use_json_stats);
+    auto make_cursor = [&](auto key, auto hash) {
+        using Cursor = AdaptiveGroupByIterator<decltype(key), decltype(hash)>;
+        return std::make_shared<Cursor>(info,
+                                        result.total_nq_,
+                                        std::move(scalar_context),
+                                        std::move(getter),
+                                        segment,
+                                        snapshot,
+                                        use_json_stats);
+    };
+    if (UseIntegerKey(info, segment)) {
+        result.group_by_iterator_ =
+            make_cursor(IntegerKey{}, std::hash<IntegerKey>{});
+    } else {
+        result.group_by_iterator_ =
+            make_cursor(CompositeGroupKey{}, CompositeGroupKeyHash{});
+    }
     result.group_by_iterator_->Expand(
         result,
         std::vector<int64_t>(result.total_nq_,
                              info.group_by_iterator_batch_size_),
         op_context,
         false);
+    ReleaseIfComplete(result);
 }
 
 bool
@@ -683,7 +816,7 @@ ReadGroupByPage(SearchResult& result,
             count + std::min(std::max<int64_t>(1, count), k - count);
         limits[q] = quotas[q] > 0 ? std::max(doubled, quotas[q]) : count;
     }
-    auto previous_offsets = std::move(result.seg_offsets_);
+    const auto previous_offsets = result.seg_offsets_;
     auto previous_keys = std::move(result.primary_keys_);
     cursor.Expand(result, limits, &retained, true);
     result.search_storage_cost_.scanned_remote_bytes +=
@@ -693,5 +826,6 @@ ReadGroupByPage(SearchResult& result,
     FillPagePrimaryKeys(
         result, plan, previous_offsets, std::move(previous_keys), op_context);
     segcore::SortEqualScoresByPks(&result);
+    ReleaseIfComplete(result);
 }
 }  // namespace milvus::exec
